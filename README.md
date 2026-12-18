@@ -7,7 +7,7 @@ webhooks, rate limits and outages out of Fintech Core business logic.
 
 - [x] **Milestone 1** – infrastructure, DB schema, canonical contracts
 - [x] **Milestone 2** – provider adapters & chaos sandbox
-- [ ] Milestone 3 – circuit breaker, rate limiter, idempotency
+- [x] **Milestone 3** – circuit breaker, rate limiter, idempotency
 - [ ] Milestone 4 – outbox relay, orchestrator, router
 - [ ] Milestone 5 – webhook ingestion & normalisation
 - [ ] Milestone 6 – failover / hot-swap integration tests
@@ -23,7 +23,7 @@ npm run dev             # Fastify on :3000  (GET /health, GET /ready)
 ```
 
 ```bash
-npm test                # unit tests
+npm test                # all tests (spawns a throwaway local redis-server; set TEST_REDIS_URL to use another)
 npm run typecheck
 npm run sandbox         # mock vendors + chaos API on :4010 (no Docker needed)
 npm run db:generate     # after editing src/db/schema.ts
@@ -36,6 +36,7 @@ npm run db:generate     # after editing src/db/schema.ts
 | `src/canonical/` | Zod canonical models: KYC, payments, event envelope, topic names |
 | `src/db/schema.ts` | Drizzle tables: `transactions`, `outbox_events`, `routing_policies`, `webhook_audit_logs`, `idempotency_keys` |
 | `src/adapters/` | `IKycProvider` / `IPaymentRailProvider`, capability matrix, `ProviderError` classification, registry; Sumsub, Onfido, SEPA rail A, USDC/Solana adapters |
+| `src/engine/` | Redis-backed `CircuitBreaker` and `TokenBucketRateLimiter` (atomic Lua), Postgres `IdempotencyService`, Redis `WebhookDeduper` |
 | `src/sandbox/` | Mock vendors with chaos injection and signed webhook emission |
 | `src/config/env.ts` | Validated environment |
 | `src/api/app.ts` | Fastify app factory (health/readiness for now) |
@@ -76,3 +77,16 @@ curl -XDELETE localhost:4010/__chaos            # reset everything
 ```
 
 Vendors: `sumsub`, `onfido`, `sepa-rail-a`, `crypto-usdc`. `state` is in each vendor's own vocabulary.
+
+## Resilience primitives (`src/engine/`)
+
+- **Circuit breaker** per `provider:rail`: rolling 10s window (error rate and optional p95 latency) → `OPEN` →
+  after cooldown `HALF_OPEN` (≈5% sampled probes, plus a guaranteed probe per interval so low traffic still
+  recovers) → `CLOSED` after N probe successes. `execute(key, fn)` throws `ProviderError(CIRCUIT_OPEN)`,
+  which is pre-execution and so always fallback-safe. Vendor 4xx and our own exceptions never count against
+  it. Operator `FORCE_OPEN` / `FORCE_CLOSED` overrides are built in for the admin API.
+- **Token bucket** per vendor, sized from the capability matrix; `tryAcquire` never waits, `acquire` throttles
+  up to `maxWaitMs`, then returns false so the caller can shift to a secondary provider instead of eating a 429.
+- **Idempotency**: `IdempotencyService` (API commands, Postgres) returns `NEW | REPLAY | IN_FLIGHT | MISMATCH`
+  and recovers from crashed workers by lock expiry. `WebhookDeduper` (Redis) does claim → done / release.
+- Redis time-based logic takes `now` from the caller (injectable); workers need roughly synchronised clocks.

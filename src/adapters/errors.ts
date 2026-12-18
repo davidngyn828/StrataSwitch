@@ -6,7 +6,8 @@ export type ProviderErrorKind =
   | 'SERVER_ERROR' // other 5xx
   | 'REJECTED' // 4xx: vendor refused the request itself
   | 'AUTH' // 401/403: our credentials/config
-  | 'INVALID_RESPONSE'; // 2xx but unparseable
+  | 'INVALID_RESPONSE' // 2xx but unparseable
+  | 'CIRCUIT_OPEN'; // our breaker refused the call; the vendor was never contacted
 
 export interface ProviderErrorInit {
   providerId: string;
@@ -50,7 +51,8 @@ export class ProviderError extends Error {
 
   /** Should this failure count towards the provider's circuit breaker? A vendor 4xx does not. */
   get isHealthFailure(): boolean {
-    return this.kind !== 'REJECTED';
+    // CIRCUIT_OPEN is our own decision, not new evidence about the vendor.
+    return this.kind !== 'REJECTED' && this.kind !== 'CIRCUIT_OPEN';
   }
 }
 
