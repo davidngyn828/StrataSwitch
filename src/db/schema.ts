@@ -24,6 +24,8 @@ export const transactionStatusEnum = pgEnum('transaction_status', [
   'PENDING',
   'COMPLETED',
   'FAILED',
+  /** An ambiguous provider outcome we could not resolve: needs a human/reconciliation job. */
+  'NEEDS_RECONCILIATION',
 ]);
 export const outboxStatusEnum = pgEnum('outbox_status', ['PENDING', 'PUBLISHED', 'FAILED']);
 export const webhookStatusEnum = pgEnum('webhook_status', [

@@ -13,6 +13,8 @@ import type { IPaymentRailProvider, PaymentEventContext, PaymentUpdate, RawWebho
 import { verifyHmacSha256Hex } from '../signing.js';
 
 export interface SepaRailAConfig {
+  /** Provider id and URL prefix. Override to run several SEPA vendors (e.g. `sepa-rail-b`). */
+  id?: string;
   baseUrl: string;
   apiKey: string;
   webhookSecret: string;
@@ -66,7 +68,7 @@ export function mapSepaStatus(
 }
 
 export class SepaRailAAdapter implements IPaymentRailProvider {
-  readonly id = 'sepa-rail-a';
+  readonly id: string;
   readonly kind = 'PAYMENT' as const;
   readonly capabilities: PaymentCapabilities = {
     maxRateLimitPerSec: 50,
@@ -79,6 +81,7 @@ export class SepaRailAAdapter implements IPaymentRailProvider {
   private readonly http: VendorHttpClient;
 
   constructor(private readonly cfg: SepaRailAConfig) {
+    this.id = cfg.id ?? 'sepa-rail-a';
     this.http = new VendorHttpClient({
       providerId: this.id,
       baseUrl: cfg.baseUrl,
@@ -94,7 +97,7 @@ export class SepaRailAAdapter implements IPaymentRailProvider {
       throw new ProviderError({ providerId: this.id, kind: 'REJECTED', preExecution: true, message: 'SEPA requires IBAN accounts' });
     }
     // Vendor dedups on Idempotency-Key: re-sending to *this* provider can't double-pay.
-    const res = await this.http.request('POST', '/sepa-rail-a/v1/instant-credit-transfers', {
+    const res = await this.http.request('POST', `/${this.id}/v1/instant-credit-transfers`, {
       headers: { 'idempotency-key': req.idempotency_key },
       body: {
         end_to_end_id: ctx.transferId,
@@ -110,7 +113,7 @@ export class SepaRailAAdapter implements IPaymentRailProvider {
   }
 
   async getTransfer(providerReference: string): Promise<PaymentUpdate> {
-    const res = await this.http.request('GET', `/sepa-rail-a/v1/instant-credit-transfers/${encodeURIComponent(providerReference)}`, {
+    const res = await this.http.request('GET', `/${this.id}/v1/instant-credit-transfers/${encodeURIComponent(providerReference)}`, {
       schema: TransferSchema, retrySafe: true,
     });
     return { providerReference, updatedAt: new Date().toISOString(), ...mapSepaStatus(res.status, res.reason_code) };

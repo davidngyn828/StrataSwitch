@@ -8,7 +8,7 @@ webhooks, rate limits and outages out of Fintech Core business logic.
 - [x] **Milestone 1** – infrastructure, DB schema, canonical contracts
 - [x] **Milestone 2** – provider adapters & chaos sandbox
 - [x] **Milestone 3** – circuit breaker, rate limiter, idempotency
-- [ ] Milestone 4 – outbox relay, orchestrator, router
+- [x] **Milestone 4** – outbox relay, orchestrator, router
 - [ ] Milestone 5 – webhook ingestion & normalisation
 - [ ] Milestone 6 – failover / hot-swap integration tests
 
@@ -19,7 +19,10 @@ cp .env.example .env
 npm install
 npm run infra:up        # Postgres :5432, Redis :6379, Redpanda :19092, Console :8080
 npm run db:migrate      # applies ./drizzle migrations
-npm run dev             # Fastify on :3000  (GET /health, GET /ready)
+npm run db:seed         # starter routing policies
+npm run sandbox         # mock vendors on :4010 (separate terminal)
+npm run dev             # Fastify on :3000: /health, /ready, POST /v1/orchestrate/{payments,kyc}
+npm run worker          # outbox relay + outbound worker (needs Kafka from infra:up)
 ```
 
 ```bash
@@ -37,6 +40,7 @@ npm run db:generate     # after editing src/db/schema.ts
 | `src/db/schema.ts` | Drizzle tables: `transactions`, `outbox_events`, `routing_policies`, `webhook_audit_logs`, `idempotency_keys` |
 | `src/adapters/` | `IKycProvider` / `IPaymentRailProvider`, capability matrix, `ProviderError` classification, registry; Sumsub, Onfido, SEPA rail A, USDC/Solana adapters |
 | `src/engine/` | Redis-backed `CircuitBreaker` and `TokenBucketRateLimiter` (atomic Lua), Postgres `IdempotencyService`, Redis `WebhookDeduper` |
+| `src/messaging/` | `MessageBroker` contract with Kafka and in-memory implementations, transactional outbox + relay, `OutboundWorker` |
 | `src/sandbox/` | Mock vendors with chaos injection and signed webhook emission |
 | `src/config/env.ts` | Validated environment |
 | `src/api/app.ts` | Fastify app factory (health/readiness for now) |
@@ -90,3 +94,36 @@ Vendors: `sumsub`, `onfido`, `sepa-rail-a`, `crypto-usdc`. `state` is in each ve
 - **Idempotency**: `IdempotencyService` (API commands, Postgres) returns `NEW | REPLAY | IN_FLIGHT | MISMATCH`
   and recovers from crashed workers by lock expiry. `WebhookDeduper` (Redis) does claim → done / release.
 - Redis time-based logic takes `now` from the caller (injectable); workers need roughly synchronised clocks.
+
+## Orchestration (Flow 1)
+
+```
+POST /v1/orchestrate/payments  (X-Idempotency-Key)
+  └─ ONE DB transaction: transaction(QUEUED) + outbox command + stored idempotent response  → 202
+outbox relay ──► commands.payments.outbound (key = transfer id)
+  └─ OutboundWorker: route → rate limit → circuit breaker → adapter → (fallback)
+       └─ ONE DB transaction: outcome + outbox canonical event ──► core.events.payment
+```
+
+**Routing** (`routing_policies`, editable at runtime): first matching policy by priority with at least one
+eligible provider wins. Eligible = registered, capable of the exact request, circuit not hard-open. Order =
+weighted canary pick (sticky per idempotency key), other live targets, then `fallback_chain`. `weight: 0`
+drains a provider; `100 → 0` is a hot swap (changes are visible after `DbPolicyStore` TTL, 1s, or `invalidate()`).
+
+**Why a payment can't be sent twice**
+- Fallback to a *different* provider only after failures that prove the vendor did not act (refused, 429, 503, open circuit, no local rate-limit token).
+- An `IN_FLIGHT` attempt is persisted *before* each vendor call. After a crash, or an ambiguous result (timeout, 5xx), the redelivered command is **pinned to that vendor** (which dedups on the idempotency key) and never fails over.
+- Still ambiguous after `maxRounds`: status `NEEDS_RECONCILIATION`, no event: a human/reconciliation job decides.
+- KYC is retry-safe, so it may fail over on any non-4xx error.
+
+**Open circuits** are an outage, not "unsupported": the command is retried (backoff), and only after `maxRounds`
+fails with `RAIL_UNAVAILABLE`. "No capable provider" fails immediately with `UNSUPPORTED_CORRIDOR`.
+
+**Delivery guarantees**: at-least-once everywhere. The relay publishes under a single advisory lock, blocks a
+key behind its own backing-off message, and sends `event_id` as a header for consumer-side dedup.
+
+**Known gaps (deliberate, see Milestone 5/6)**
+- Canonical KYC has no "error" status, so KYC failures other than "country not covered" produce no `kyc.updated` event (Core can poll `GET /v1/orchestrate/transactions/:id`). Decide whether to add one.
+- `NEEDS_RECONCILIATION` emits no event and no reconciliation job exists yet.
+- Retry backoff sleeps inside the handler, which delays other commands on the same partition.
+- `KafkaBroker` / `npm run worker` are not covered by automated tests (no Docker here); everything else runs against the in-memory broker.

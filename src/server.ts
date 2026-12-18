@@ -1,13 +1,15 @@
 import { loadEnv } from './config/env.js';
 import { createDb } from './db/client.js';
 import { buildApp } from './api/app.js';
+import { CommandIntake, IdempotencyService } from './engine/index.js';
 
 const env = loadEnv();
-const { pool } = createDb(env.DATABASE_URL);
+const { db, pool } = createDb(env.DATABASE_URL);
 
 const app = buildApp({
   env,
   readiness: { postgres: () => pool.query('select 1') },
+  orchestrate: { db, intake: new CommandIntake(db, new IdempotencyService(db)) },
 });
 
 const shutdown = async (signal: string) => {

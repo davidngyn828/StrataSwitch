@@ -1,55 +1,63 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { createServer } from 'node:net';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Redis } from 'ioredis';
 
 /** Suites needing real Redis use `describe.skipIf(!redisAvailable)`. */
 export const redisAvailable = !!process.env.TEST_REDIS_URL || spawnSync('redis-server', ['--version']).status === 0;
 
 export interface TestRedis {
+  /** A redis:// URL, or a unix socket path (ioredis accepts both). */
   url: string;
   stop(): Promise<void>;
 }
 
-const freePort = () =>
-  new Promise<number>((resolve) => {
-    const s = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = s.address() as { port: number };
-      s.close(() => resolve(port));
-    });
-  });
-
 /**
  * Real Redis (Lua is required). Uses TEST_REDIS_URL if set (e.g. docker compose), otherwise spawns a
- * throwaway local `redis-server`. Returns null when neither is possible → suites skip.
+ * throwaway local `redis-server` on a private unix socket: no TCP port, so parallel test files can
+ * never collide. Returns null when neither is possible → suites skip.
  */
 export async function startTestRedis(): Promise<TestRedis | null> {
   if (process.env.TEST_REDIS_URL) return { url: process.env.TEST_REDIS_URL, stop: async () => {} };
   if (!redisAvailable) return null;
 
-  const port = await freePort();
-  const child: ChildProcess = spawn('redis-server', ['--port', String(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'], { stdio: 'ignore' });
-  const url = `redis://127.0.0.1:${port}`;
-  const probe = new Redis(url, { lazyConnect: true, retryStrategy: () => 100, maxRetriesPerRequest: null });
+  const dir = mkdtempSync(join(tmpdir(), 'strata-redis-'));
+  const sock = join(dir, 'redis.sock');
+  const child: ChildProcess = spawn('redis-server', ['--port', '0', '--unixsocket', sock, '--unixsocketperm', '700', '--save', '', '--appendonly', 'no'], { stdio: 'ignore' });
+  let exited = false;
+  child.once('exit', () => (exited = true));
+
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  const abort = () => {
+    child.kill();
+    cleanup();
+    return null;
+  };
+
+  // The socket file appears once the server is listening.
   const deadline = Date.now() + 5_000;
-  for (;;) {
-    try {
-      await probe.connect();
-      await probe.ping();
-      break;
-    } catch {
-      if (Date.now() > deadline) {
-        child.kill();
-        return null;
-      }
-      await new Promise((r) => setTimeout(r, 50));
-    }
+  while (!existsSync(sock)) {
+    if (exited || Date.now() > deadline) return abort();
+    await new Promise((r) => setTimeout(r, 20));
   }
-  probe.disconnect();
+  const probe = new Redis(sock, { lazyConnect: true, maxRetriesPerRequest: 1, retryStrategy: () => null });
+  probe.on('error', () => {});
+  try {
+    await probe.connect();
+    await probe.ping();
+  } catch {
+    return abort();
+  } finally {
+    probe.disconnect();
+  }
   return {
-    url,
+    url: sock,
     stop: () =>
       new Promise((resolve) => {
-        child.once('exit', () => resolve());
+        const done = () => { cleanup(); resolve(); };
+        if (exited) return done();
+        child.once('exit', done);
         child.kill('SIGTERM');
       }),
   };

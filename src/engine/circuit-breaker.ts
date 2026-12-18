@@ -293,6 +293,19 @@ export class CircuitBreaker {
     };
   }
 
+  /**
+   * Cheap health check for routing: false only while the circuit is hard-open (cooldown not yet
+   * elapsed) or pinned open. An OPEN circuit past its cooldown stays routable so it can receive
+   * the probes that let it recover. Never consumes a probe slot.
+   */
+  async isCallable(key: string): Promise<boolean> {
+    const s = await this.snapshot(key);
+    if (s.override === 'FORCE_OPEN') return false;
+    if (s.override === 'FORCE_CLOSED') return true;
+    if (s.state === 'OPEN') return s.openedAt !== null && this.now() - s.openedAt >= this.cfg.cooldownMs;
+    return true;
+  }
+
   /** Operator override (admin API): pin a circuit open/closed, or pass null to release it. */
   async setOverride(key: string, mode: CircuitOverride | null): Promise<void> {
     const [stateKey] = this.keys(key);

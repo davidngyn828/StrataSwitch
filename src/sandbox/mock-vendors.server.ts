@@ -46,7 +46,7 @@ export interface MockVendorServerOptions {
 }
 
 /**
- * Four fake vendors (Sumsub-like, Onfido-like, SEPA Instant rail, USDC/Solana rail) behind one
+ * Five fake vendors (Sumsub-like, Onfido-like, two SEPA Instant rails, USDC/Solana rail) behind one
  * Fastify app, with per-vendor chaos controls:
  *
  *   PUT    /__chaos/:vendor            partial ChaosConfig (latency, down, failNext, errorRate,
@@ -65,6 +65,7 @@ export function buildMockVendorServer(opts: MockVendorServerOptions = {}): MockV
     createSumsubMock(secrets.sumsubWebhookSecret),
     createOnfidoMock(secrets.onfidoWebhookSecret),
     createSepaMock(secrets.sepaWebhookSecret),
+    createSepaMock(secrets.sepaWebhookSecret, 'sepa-rail-b'), // second SEPA vendor so failover can be exercised
     createCryptoMock(secrets.cryptoPrivateKey),
   ];
   const vendors = Object.fromEntries(list.map((v) => [v.id, v]));

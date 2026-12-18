@@ -1,13 +1,16 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Env } from '../config/env.js';
+import { orchestrateRoutes, type OrchestrateDeps } from './orchestrate.routes.js';
 
 export interface AppDeps {
   env: Pick<Env, 'LOG_LEVEL' | 'NODE_ENV'>;
   /** Readiness probes keyed by dependency name; each resolves or throws. */
   readiness?: Record<string, () => Promise<unknown>>;
+  /** When provided, the orchestration endpoints are mounted. */
+  orchestrate?: OrchestrateDeps;
 }
 
-export function buildApp({ env, readiness = {} }: AppDeps): FastifyInstance {
+export function buildApp({ env, readiness = {}, orchestrate }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger: env.NODE_ENV === 'test' ? false : { level: env.LOG_LEVEL },
     // Webhook signatures are computed over raw bytes; routes added later will opt into raw body.
@@ -33,6 +36,8 @@ export function buildApp({ env, readiness = {} }: AppDeps): FastifyInstance {
     const ok = checks.every(([, s]) => s === 'ok');
     return reply.code(ok ? 200 : 503).send({ status: ok ? 'ok' : 'degraded', checks: Object.fromEntries(checks) });
   });
+
+  if (orchestrate) void app.register(orchestrateRoutes(orchestrate));
 
   return app;
 }

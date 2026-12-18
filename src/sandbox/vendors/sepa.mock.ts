@@ -14,13 +14,13 @@ interface CreateBody {
   amount?: { value?: string; currency?: string };
 }
 
-export function createSepaMock(secret: string): MockVendor {
+export function createSepaMock(secret: string, id = 'sepa-rail-a'): MockVendor {
   const transfers = new Map<string, Transfer>();
   const byIdempotencyKey = new Map<string, string>();
   let created = 0;
 
   return {
-    id: 'sepa-rail-a',
+    id,
     createdCount: () => created,
     reset() {
       transfers.clear();
@@ -28,7 +28,7 @@ export function createSepaMock(secret: string): MockVendor {
       created = 0;
     },
     register(app) {
-      app.post<{ Body: CreateBody }>('/sepa-rail-a/v1/instant-credit-transfers', async (req, reply) => {
+      app.post<{ Body: CreateBody }>(`/${id}/v1/instant-credit-transfers`, async (req, reply) => {
         const key = req.headers['idempotency-key'];
         if (typeof key !== 'string' || !key) return reply.code(400).send({ error: 'idempotency-key header required' });
         if (req.body?.amount?.currency !== 'EUR') return reply.code(422).send({ error: 'UNSUPPORTED_CURRENCY' });
@@ -44,7 +44,7 @@ export function createSepaMock(secret: string): MockVendor {
         return reply.code(201).send(t);
       });
 
-      app.get<{ Params: { id: string } }>('/sepa-rail-a/v1/instant-credit-transfers/:id', async (req, reply) => {
+      app.get<{ Params: { id: string } }>(`/${id}/v1/instant-credit-transfers/:id`, async (req, reply) => {
         return transfers.get(req.params.id) ?? reply.code(404).send({ error: 'NOT_FOUND' });
       });
     },

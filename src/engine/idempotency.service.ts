@@ -6,7 +6,7 @@ import { idempotencyKeys } from '../db/schema.js';
 
 // Works with node-postgres (prod) and PGlite (tests).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyPgDb = PgDatabase<any, any>;
+export type AnyPgDb = PgDatabase<any, any>;
 
 /** Deterministic JSON: object keys sorted recursively so {a,b} and {b,a} hash identically. */
 export function stableStringify(value: unknown): string {
@@ -92,17 +92,17 @@ export class IdempotencyService {
     return { kind: 'IN_FLIGHT' };
   }
 
-  /** Store the response so retries replay it. */
-  async complete(id: string, result: { status: number; body: unknown; transactionId?: string }): Promise<void> {
-    await this.db
+  /** Store the response so retries replay it. Pass a transaction as `executor` to make it atomic with the work. */
+  async complete(id: string, result: { status: number; body: unknown; transactionId?: string }, executor: AnyPgDb = this.db): Promise<void> {
+    await executor
       .update(idempotencyKeys)
       .set({ status: 'COMPLETED', responseStatus: result.status, responseBody: result.body ?? null, transactionId: result.transactionId ?? null, lockedUntil: null })
       .where(eq(idempotencyKeys.id, id));
   }
 
   /** Give the key back after a failure that had no side effects, so the client can retry. */
-  async release(id: string): Promise<void> {
-    await this.db.delete(idempotencyKeys).where(and(eq(idempotencyKeys.id, id), eq(idempotencyKeys.status, 'IN_PROGRESS')));
+  async release(id: string, executor: AnyPgDb = this.db): Promise<void> {
+    await executor.delete(idempotencyKeys).where(and(eq(idempotencyKeys.id, id), eq(idempotencyKeys.status, 'IN_PROGRESS')));
   }
 }
 
