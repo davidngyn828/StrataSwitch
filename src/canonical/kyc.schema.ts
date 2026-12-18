@@ -108,3 +108,7 @@ export const IdentityVerificationSchema = z.object({
   updated_at: IsoDateTimeSchema,
 });
 export type IdentityVerification = z.infer<typeof IdentityVerificationSchema>;
+
+export type KycSubjectType = z.infer<typeof KycSubjectTypeSchema>;
+export type KycDocumentType = z.infer<typeof KycDocumentTypeSchema>;
+export type KycRejectionReason = z.infer<typeof KycRejectionReasonSchema>;

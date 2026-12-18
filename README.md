@@ -6,7 +6,7 @@ webhooks, rate limits and outages out of Fintech Core business logic.
 ## Status
 
 - [x] **Milestone 1** – infrastructure, DB schema, canonical contracts
-- [ ] Milestone 2 – adapters & chaos sandbox
+- [x] **Milestone 2** – provider adapters & chaos sandbox
 - [ ] Milestone 3 – circuit breaker, rate limiter, idempotency
 - [ ] Milestone 4 – outbox relay, orchestrator, router
 - [ ] Milestone 5 – webhook ingestion & normalisation
@@ -25,6 +25,7 @@ npm run dev             # Fastify on :3000  (GET /health, GET /ready)
 ```bash
 npm test                # unit tests
 npm run typecheck
+npm run sandbox         # mock vendors + chaos API on :4010 (no Docker needed)
 npm run db:generate     # after editing src/db/schema.ts
 ```
 
@@ -34,6 +35,8 @@ npm run db:generate     # after editing src/db/schema.ts
 | --- | --- |
 | `src/canonical/` | Zod canonical models: KYC, payments, event envelope, topic names |
 | `src/db/schema.ts` | Drizzle tables: `transactions`, `outbox_events`, `routing_policies`, `webhook_audit_logs`, `idempotency_keys` |
+| `src/adapters/` | `IKycProvider` / `IPaymentRailProvider`, capability matrix, `ProviderError` classification, registry; Sumsub, Onfido, SEPA rail A, USDC/Solana adapters |
+| `src/sandbox/` | Mock vendors with chaos injection and signed webhook emission |
 | `src/config/env.ts` | Validated environment |
 | `src/api/app.ts` | Fastify app factory (health/readiness for now) |
 
@@ -44,3 +47,32 @@ npm run db:generate     # after editing src/db/schema.ts
 - `webhook_audit_logs` has a partial unique index on `(provider_id, dedup_key)` for valid-signature deliveries only, so forged requests can't pre-empt a genuine event.
 - `outbox_events` uses an identity id so the relay publishes in insert order.
 - Card issuing (`CardProgram`) is specified but deferred; it is not part of Milestone 1.
+
+## Adapters & failure semantics
+
+Every adapter failure is a `ProviderError` with `kind`, `preExecution`, `safeToFallback`, `isHealthFailure`:
+
+| Failure | preExecution | safeToFallback (payments) | safeToFallback (KYC) |
+| --- | --- | --- | --- |
+| connection refused | yes | yes | yes |
+| 429 / 503 | yes | yes | yes |
+| timeout, 500, bad response | **no** (ambiguous) | **no** | yes |
+| vendor 4xx | – | no | no |
+
+Money movement may only fail over to a *different* provider when `safeToFallback` is true; ambiguous
+outcomes must be reconciled (`getTransfer`) or retried on the **same** vendor, which dedups on the
+idempotency key. A vendor 4xx is not a health failure and must not trip a circuit breaker.
+
+## Chaos sandbox (`npm run sandbox`)
+
+```bash
+curl -XPUT localhost:4010/__chaos/sepa-rail-a -H 'content-type: application/json' \
+  -d '{"failNext":5,"failStatus":500}'          # also: down, latencyMs, errorRate, rateLimitPerSec,
+                                                #       failAfterCommit, extraWebhookCopies
+curl -XPOST localhost:4010/__sandbox/sepa-rail-a/webhooks -H 'content-type: application/json' \
+  -d '{"callback_url":"http://localhost:3000/webhooks/inbound/sepa-rail-a","reference":"sct_…","state":{"status":"ACSC"},"copies":5}'
+curl localhost:4010/__chaos/sepa-rail-a         # config, request counters, resources created
+curl -XDELETE localhost:4010/__chaos            # reset everything
+```
+
+Vendors: `sumsub`, `onfido`, `sepa-rail-a`, `crypto-usdc`. `state` is in each vendor's own vocabulary.

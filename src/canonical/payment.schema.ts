@@ -127,3 +127,23 @@ export const PaymentTransferSchema = z
     }
   });
 export type PaymentTransfer = z.infer<typeof PaymentTransferSchema>;
+
+/** Decimal places per currency: how many digits `amount_minor_units` carries after the point. */
+export const CURRENCY_DECIMALS: Readonly<Record<string, number>> = {
+  EUR: 2,
+  USD: 2,
+  GBP: 2,
+  CHF: 2,
+  JPY: 0,
+  USDC: 6,
+};
+
+/** 12_500 EUR minor units → "125.00". Pure string maths: no floating point. */
+export function minorUnitsToDecimalString(amount: number, currency: string): string {
+  const decimals = CURRENCY_DECIMALS[currency];
+  if (decimals === undefined) throw new Error(`Unknown currency decimals: ${currency}`);
+  if (!Number.isSafeInteger(amount) || amount < 0) throw new Error(`Invalid minor-unit amount: ${amount}`);
+  if (decimals === 0) return String(amount);
+  const digits = String(amount).padStart(decimals + 1, '0');
+  return `${digits.slice(0, -decimals)}.${digits.slice(-decimals)}`;
+}
