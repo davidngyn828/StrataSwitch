@@ -68,7 +68,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
   const ADMIN_KEY = 'admin-key-0123456789abcdef';
   const app = buildApp({
     env: { LOG_LEVEL: 'silent', NODE_ENV: 'test' },
-    orchestrate: { intake, db: t.db }, webhooks: gateway, admin: { apiKey: ADMIN_KEY, dlq },
+    orchestrate: { intake, db: t.db }, webhooks: gateway, admin: { apiKey: ADMIN_KEY, dlq, routing: { db: t.db, policies, breaker, knownProviders: () => registry.ids() } },
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const appUrl = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;

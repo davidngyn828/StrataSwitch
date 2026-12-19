@@ -10,7 +10,7 @@ webhooks, rate limits and outages out of Fintech Core business logic.
 - [x] **Milestone 3** – circuit breaker, rate limiter, idempotency
 - [x] **Milestone 4** – outbox relay, orchestrator, router
 - [x] **Milestone 5** – webhook ingestion, normalisation, DLQ
-- [ ] Milestone 6 – failover / hot-swap integration tests
+- [x] **Milestone 6** – zero-downtime route switch, failover & chaos integration tests
 
 ## Quick start
 
@@ -140,3 +140,25 @@ Vendors must get a fast answer; all real work happens asynchronously.
 5. **Failures**: a webhook that beats our own commit is retried (transient); malformed/mismatched ones go straight to the DLQ; transient failures dead-letter after `maxAttempts` (5). Dead letters keep the raw payload.
 
 **Operator API** (requires `ADMIN_API_KEY`, sent as `x-admin-key`): `GET /admin/dlq?provider=&limit=` and `POST /admin/dlq/replay` with `{ids?, provider?, limit?}` (at least one filter required). Replay is safe: normalisation is idempotent.
+
+## Control plane (hot-swap & circuits)
+
+All under `x-admin-key`:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /admin/routes?domain=` | list routing policies |
+| `PATCH /admin/routes` | change `targets`, `fallback_chain`, `conditions`, `enabled`, `priority` of one policy `{domain, name, ...}`; optional `expected_version` → `409` on a lost race. Unknown providers / bad weights → `400` and nothing changes |
+| `GET /admin/circuits/:key` | breaker snapshot; `key` is `<provider>:KYC` or `<provider>:<RAIL>` |
+| `PUT /admin/circuits/:key` | `{override: "FORCE_OPEN" \| "FORCE_CLOSED" \| null}` |
+
+**Zero-downtime switch**: `PATCH` is one atomic `UPDATE` (version bumped). Routing reads policies per command (1s TTL cache, dropped immediately on the instance that handled the PATCH), so no restart or drain is needed. Commands accepted earlier but not yet processed follow the new policy; a command already in flight at a vendor stays pinned to it (never double-submits). Example – move all EU KYC from Sumsub to Onfido:
+
+```
+curl -X PATCH :3000/admin/routes -H "x-admin-key: $KEY" -H 'content-type: application/json' \
+  -d '{"domain":"KYC","name":"eu-kyc","targets":[{"provider":"onfido","weight":100}],"fallback_chain":[]}'
+```
+
+Note: a target's other weighted targets are *alternates* the router may spill to when the selected one is rate-limited or its circuit is open.
+
+`tests/integration/failover.test.ts` proves: 5 failures trip a breaker and the 6th request goes to the fallback untouched; 5 parallel identical webhooks (even redelivered concurrently to the worker) change state once; a mid-flight Sumsub→Onfido flip under 60 concurrent requests drops none.
