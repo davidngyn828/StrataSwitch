@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { routingPolicies } from '../db/schema.js';
 import type { CircuitBreaker } from '../engine/circuit-breaker.js';
 import type { DlqService } from '../engine/dlq.service.js';
+import type { ReconciliationService } from '../engine/reconciliation.service.js';
 import type { AnyPgDb } from '../engine/idempotency.service.js';
 import type { DbPolicyStore } from '../engine/routing-policy.store.js';
 import { FallbackChainSchema, PolicyConditionsSchema, PolicyTargetsSchema } from '../engine/routing-policy.js';
@@ -13,6 +14,7 @@ export interface AdminDeps {
   /** Shared secret for the `x-admin-key` header. */
   apiKey: string;
   dlq: DlqService;
+  reconciliation?: ReconciliationService;
   /** Routing control plane. Omit to leave `/admin/routes` and `/admin/circuits` unmounted. */
   routing?: {
     db: AnyPgDb;
@@ -73,6 +75,21 @@ export function adminRoutes(deps: AdminDeps) {
       if (!body.success) return reply.code(400).send({ error: 'invalid_request', issues: body.error.issues.map((i) => i.message) });
       return deps.dlq.replay(body.data);
     });
+
+    const rec = deps.reconciliation;
+    if (rec) {
+      app.get<{ Querystring: { limit?: string } }>('/admin/reconciliation', async (req) => ({ entries: await rec.list({ limit: req.query.limit ? Number(req.query.limit) : undefined }) }));
+      const answer = (reply: FastifyReply, r: string) => (r === 'NOT_FOUND' ? reply.code(404).send({ error: 'not_awaiting_reconciliation' }) : r === 'CONFLICT' ? reply.code(409).send({ error: 'concurrent_change' }) : { result: r });
+      app.post<{ Params: { id: string } }>('/admin/reconciliation/:id/retry', async (req, reply) => {
+        if (!z.string().uuid().safeParse(req.params.id).success) return reply.code(400).send({ error: 'invalid_id' });
+        return answer(reply, await rec.retry(req.params.id));
+      });
+      app.post<{ Params: { id: string } }>('/admin/reconciliation/:id/write-off', async (req, reply) => {
+        const body = z.object({ by: z.string().min(1).max(100), reason: z.string().min(5).max(500) }).strict().safeParse(req.body ?? {});
+        if (!body.success || !z.string().uuid().safeParse(req.params.id).success) return reply.code(400).send({ error: 'invalid_request', message: 'need uuid id and {by, reason}' });
+        return answer(reply, await rec.writeOff(req.params.id, body.data.by, body.data.reason));
+      });
+    }
 
     const r = deps.routing;
     if (!r) return;

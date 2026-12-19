@@ -18,6 +18,7 @@ import { KYC_TXN_STATUS, PAYMENT_TXN_STATUS } from '../engine/status-maps.js';
 import { kycCircuitKey, NoRouteError, paymentCircuitKey, type RouteDecision, type RouterService } from '../engine/router.service.js';
 import type { BrokerMessage } from './broker.js';
 import { enqueueOutbox } from './outbox.js';
+import { OPS_TOPICS } from './topics.js';
 
 /** Origin of events StrataSwitch itself generates (no vendor involved). */
 export const SYSTEM_PROVIDER_ID = 'strataswitch';
@@ -112,7 +113,13 @@ export class OutboundWorker {
   private async drive<Req>(row: Transaction, ops: DomainOps<Req>): Promise<void> {
     const req = ops.parse(row);
     const log: AttemptRecord[] = [...((row.providerAttempts as AttemptRecord[]) ?? [])];
-    const failedRounds = () => log.filter((a) => a.outcome === 'ROUND_FAILED' || a.outcome === 'AMBIGUOUS').length;
+    // Rounds count from the last reconciler re-queue: each reconciliation sweep gets a fresh retry budget.
+    const failedRounds = () => {
+      const since = log.findLastIndex((a) => a.outcome === 'RECONCILE_RETRY' || a.outcome === 'WRITE_OFF');
+      return log.slice(since + 1).filter((a) => a.outcome === 'ROUND_FAILED' || a.outcome === 'AMBIGUOUS').length;
+    };
+    const writeOff = log.findLast((a) => a.outcome === 'WRITE_OFF');
+    if (writeOff) return ops.finalize(row, req, log, { kind: 'FAIL', code: 'RECONCILIATION_WRITE_OFF', paymentCode: 'PROVIDER_ERROR', message: writeOff.reason ?? 'written off by operator' });
     const unresolved = ops.pinToUnresolvedVendor ? [...log].reverse().find((a) => a.outcome === 'IN_FLIGHT' || a.outcome === 'AMBIGUOUS')?.provider : undefined;
 
     if (failedRounds() >= this.cfg.maxRounds) return ops.finalize(row, req, log, unresolved ? { kind: 'RECONCILE' } : ops.exhausted(false));
@@ -201,6 +208,17 @@ export class OutboundWorker {
     });
   }
 
+  /** Ops alert: a vendor may have acted but we could not confirm it. Not part of Core's canonical stream. */
+  private reconciliationEvent(row: Transaction, log: AttemptRecord[]) {
+    if (log.some((a) => a.outcome === 'RECONCILE_RETRY')) return undefined; // alert once; later re-parks are the reconciler's business
+    const vendor = [...log].reverse().find((a) => a.outcome === 'IN_FLIGHT' || a.outcome === 'AMBIGUOUS')?.provider ?? null;
+    const payload = {
+      event_id: randomUUID(), event_type: 'reconciliation.required', transaction_id: row.id, domain: row.domain,
+      entity_id: row.entityId, provider_id: vendor, occurred_at: this.now().toISOString(),
+    };
+    return { topic: OPS_TOPICS.reconciliation, key: row.id, payload, type: 'reconciliation.required' };
+  }
+
   // ---------------------------------------------------------------- payments
 
   private paymentOps(): DomainOps<PaymentTransferRequest> {
@@ -234,7 +252,7 @@ export class OutboundWorker {
       finalize: async (row, req, log, t) => {
         if (t.kind === 'RECONCILE') {
           this.d.log?.('payment needs reconciliation', { transaction: row.id });
-          return this.commit(row, { status: 'NEEDS_RECONCILIATION', providerAttempts: log });
+          return this.commit(row, { status: 'NEEDS_RECONCILIATION', providerAttempts: log }, this.reconciliationEvent(row, log));
         }
         if (t.kind === 'SUCCESS') {
           const u = t.update as PaymentUpdate;
@@ -283,7 +301,7 @@ export class OutboundWorker {
       rejected: () => ({ kind: 'FAIL', code: 'PROVIDER_REJECTED' }),
       exhausted: () => ({ kind: 'FAIL', code: 'ALL_PROVIDERS_UNAVAILABLE' }),
       finalize: async (row, req, log, t) => {
-        if (t.kind === 'RECONCILE') return this.commit(row, { status: 'NEEDS_RECONCILIATION', providerAttempts: log });
+        if (t.kind === 'RECONCILE') return this.commit(row, { status: 'NEEDS_RECONCILIATION', providerAttempts: log }, this.reconciliationEvent(row, log));
         if (t.kind === 'SUCCESS') {
           const u = t.update as KycUpdate;
           const state = verificationOf(row, req, {

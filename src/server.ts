@@ -2,7 +2,7 @@ import { loadEnv } from './config/env.js';
 import { createDb } from './db/client.js';
 import { buildApp } from './api/app.js';
 import { buildRegistry } from './config/providers.js';
-import { CircuitBreaker, CommandIntake, createRedis, DbPolicyStore, DlqService, IdempotencyService, WebhookDeduper, WebhookGateway } from './engine/index.js';
+import { CircuitBreaker, CommandIntake, createRedis, DbPolicyStore, DlqService, ReconciliationService, IdempotencyService, WebhookDeduper, WebhookGateway } from './engine/index.js';
 
 const env = loadEnv();
 const { db, pool } = createDb(env.DATABASE_URL);
@@ -18,6 +18,7 @@ const app = buildApp({
     ? {
         apiKey: env.ADMIN_API_KEY,
         dlq: new DlqService(db),
+        reconciliation: new ReconciliationService(db),
         // Workers poll policies (1s TTL), so a PATCH reaches them without a restart. Breaker state lives in Redis, shared by all.
         routing: { db, policies: new DbPolicyStore(db), breaker: new CircuitBreaker(redis), knownProviders: () => registry.ids() },
       }

@@ -8,7 +8,9 @@ export type AttemptOutcome =
   | 'FALLBACK' // failed pre-execution (or retry-safe): next provider is allowed
   | 'AMBIGUOUS' // vendor may have executed: never fall back, retry the same vendor or reconcile
   | 'REJECTED' // vendor refused the request itself
-  | 'ROUND_FAILED'; // every candidate failed safely in this delivery
+  | 'ROUND_FAILED' // every candidate failed safely in this delivery
+  | 'RECONCILE_RETRY' // marker: reconciler re-queued the command; rounds are counted from here
+  | 'WRITE_OFF'; // marker: operator declared the outcome FAILED; the worker finalises it
 
 export interface AttemptRecord {
   provider: string;

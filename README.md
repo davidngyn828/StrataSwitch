@@ -124,7 +124,7 @@ key behind its own backing-off message, and sends `event_id` as a header for con
 
 **Known gaps (deliberate, see Milestone 5/6)**
 - ~~Canonical KYC has no failure status~~ — added: `FAILED` (see below).
-- `NEEDS_RECONCILIATION` emits no event and no reconciliation job exists yet.
+- ~~`NEEDS_RECONCILIATION` has no event or job~~ — added (see *Reconciliation* below).
 - Retry backoff sleeps inside the handler, which delays other commands on the same partition.
 - `KafkaBroker` / `npm run worker` are not covered by automated tests (no Docker here); everything else runs against the in-memory broker.
 
@@ -171,3 +171,12 @@ Note: a target's other weighted targets are *alternates* the router may spill to
 |---|---|
 | `PROVIDER_UNAVAILABLE` | every capable vendor was down / rate limited / circuit-open for the whole retry budget |
 | `REQUEST_REJECTED` | a vendor refused the request itself (4xx); retrying the same input will not help |
+
+## Reconciliation (`NEEDS_RECONCILIATION`)
+
+A payment/verification is parked when a vendor **may have executed it but we never saw the answer** (timeouts / 5xx for the whole retry budget). Guessing either way is unsafe (fail it and the money may have moved; send it elsewhere and it may be paid twice), so a job resolves it:
+
+1. **Alert once** on `ops.reconciliation` (`reconciliation.required`). Nothing is sent to Core's canonical stream while the outcome is unknown.
+2. **Sweep** (`ReconciliationService.sweep`, every 30s in `npm run worker`, safe on many instances): after a backoff (1m, 2m, 4m… capped at 30m) the transaction is put back to `QUEUED` and the normal outbound worker re-runs it. It stays **pinned to the vendor that may have acted** and replays the same vendor-side idempotency key, so the vendor returns its existing record rather than creating a second one. The usual event is emitted (`payment.submitted`, …) and Core never sees the detour. Each sweep gets a fresh retry budget; the circuit breaker still applies, so keep the first delay ≥ the breaker cooldown.
+3. **Escalate** after `maxSweeps` (5) or once older than `maxAgeMs` (24h, the assumed vendor idempotency window: a replay after that could be a brand-new payment). It stays parked with `failure_code = RECONCILIATION_ESCALATED`, an `ops.reconciliation` `reconciliation.escalated` alert is raised, and automation stops.
+4. **Operators** (`x-admin-key`): `GET /admin/reconciliation`; `POST /admin/reconciliation/:id/retry` (one more attempt now, even if escalated); `POST /admin/reconciliation/:id/write-off` `{by, reason}` declares it `FAILED` (`RECONCILIATION_WRITE_OFF`) and emits the canonical failure event. Write off only after checking the vendor's own records.

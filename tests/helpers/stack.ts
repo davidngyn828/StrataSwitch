@@ -3,8 +3,8 @@ import { sql } from 'drizzle-orm';
 import { CryptoUsdcAdapter, OnfidoAdapter, ProviderRegistry, SepaRailAAdapter, SumsubAdapter } from '../../src/adapters/index.js';
 import { routingPolicies, type NewRoutingPolicy } from '../../src/db/schema.js';
 import {
-  CircuitBreaker, createRedis, DbPolicyStore, IdempotencyService, TokenBucketRateLimiter, RouterService, CommandIntake,
-  paymentCircuitKey, type CircuitBreakerConfig, type Redis,
+  CircuitBreaker, ReconciliationService, createRedis, DbPolicyStore, IdempotencyService, TokenBucketRateLimiter, RouterService, CommandIntake,
+  paymentCircuitKey, type CircuitBreakerConfig, type ReconciliationConfig, type Redis,
 } from '../../src/engine/index.js';
 import { ALL_COMMAND_TOPICS, InMemoryBroker, OutboundWorker, OutboxRelay, WebhookWorker, type BrokerMessage, type OutboundWorkerConfig, type WebhookWorkerConfig } from '../../src/messaging/index.js';
 import { buildApp } from '../../src/api/app.js';
@@ -27,6 +27,7 @@ export interface StackOptions {
   breaker?: Partial<CircuitBreakerConfig>;
   worker?: Partial<OutboundWorkerConfig>;
   webhooks?: Partial<WebhookWorkerConfig>;
+  reconciliation?: Partial<ReconciliationConfig>;
   policies?: NewRoutingPolicy[] | null;
   brokerPartitions?: number;
 }
@@ -64,11 +65,12 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
   const deduper = new WebhookDeduper(redis, { prefix });
   const gateway = new WebhookGateway({ db: t.db, registry, deduper });
   const dlq = new DlqService(t.db);
+  const reconciliation = new ReconciliationService(t.db, { baseDelayMs: 1_000, maxDelayMs: 60_000, maxSweeps: 3, maxAgeMs: 3_600_000, ...opts.reconciliation });
   const webhookWorker = new WebhookWorker({ db: t.db, registry, sleep: async () => {}, config: { maxAttempts: 3, ...opts.webhooks } });
   const ADMIN_KEY = 'admin-key-0123456789abcdef';
   const app = buildApp({
     env: { LOG_LEVEL: 'silent', NODE_ENV: 'test' },
-    orchestrate: { intake, db: t.db }, webhooks: gateway, admin: { apiKey: ADMIN_KEY, dlq, routing: { db: t.db, policies, breaker, knownProviders: () => registry.ids() } },
+    orchestrate: { intake, db: t.db }, webhooks: gateway, admin: { apiKey: ADMIN_KEY, dlq, reconciliation, routing: { db: t.db, policies, breaker, knownProviders: () => registry.ids() } },
   });
   await app.listen({ port: 0, host: '127.0.0.1' });
   const appUrl = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
@@ -141,7 +143,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
 
   return {
     db: t.db, sandbox, redis, registry, breaker, limiter, policies, router, idempotency, intake, broker, relay, worker,
-    app, appUrl, hookUrl, gateway, deduper, dlq, webhookWorker, ADMIN_KEY, deliverWebhooks, emit,
+    app, appUrl, hookUrl, gateway, deduper, dlq, reconciliation, webhookWorker, ADMIN_KEY, deliverWebhooks, emit,
     clock, prefix, seed, reset, deliver, redeliverAll, coreEvents, paymentCircuitKey,
     async close() {
       await app.close();
