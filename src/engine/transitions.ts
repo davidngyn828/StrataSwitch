@@ -16,7 +16,7 @@ export function decidePayment(from: PaymentStatus, to: PaymentStatus): Decision 
   return { apply: true };
 }
 
-const KYC_FINAL: readonly KycStatus[] = ['APPROVED', 'REJECTED'];
+const KYC_FINAL: readonly KycStatus[] = ['APPROVED', 'REJECTED', 'FAILED'];
 
 /** KYC may bounce between IN_REVIEW and ACTION_REQUIRED (resubmissions) but never un-decides or returns to PENDING. */
 export function decideKyc(from: KycStatus, to: KycStatus): Decision {

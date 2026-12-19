@@ -26,6 +26,7 @@ describe('KYC transitions', () => {
     ['ACTION_REQUIRED', 'IN_REVIEW', true], ['IN_REVIEW', 'REJECTED', true],
     ['APPROVED', 'IN_REVIEW', false], ['REJECTED', 'APPROVED', false], ['IN_REVIEW', 'PENDING', false],
     ['IN_REVIEW', 'IN_REVIEW', false],
+    ['FAILED', 'APPROVED', false], ['FAILED', 'IN_REVIEW', false], ['PENDING', 'FAILED', true],
   ])('%s → %s applies=%s', (from, to, expected) => {
     expect(ok(decideKyc(from, to))).toBe(expected);
   });

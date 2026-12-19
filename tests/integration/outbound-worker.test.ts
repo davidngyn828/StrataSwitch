@@ -275,6 +275,27 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       expect(await txn(id)).toMatchObject({ status: 'FAILED', failureCode: 'NO_ROUTE' });
       expect(s.coreEvents('core.events.kyc')[0]).toMatchObject({ entity_id: 'user-jp', payload: { status: 'REJECTED', rejection_reasons: ['UNSUPPORTED_COUNTRY'] } });
     });
+
+    it('every capable vendor down → retried, then FAILED / PROVIDER_UNAVAILABLE (not a REJECTED identity decision)', async () => {
+      s.sandbox.chaos.configure('sumsub', { down: true });
+      s.sandbox.chaos.configure('onfido', { down: true });
+      const id = await submitKyc('DE', 'user-down');
+      for (let i = 0; i < 6; i++) await (i === 0 ? s.deliver() : s.redeliverAll());
+      expect(await txn(id)).toMatchObject({ status: 'FAILED', failureCode: 'ALL_PROVIDERS_UNAVAILABLE' });
+      const ev = s.coreEvents('core.events.kyc');
+      expect(ev).toHaveLength(1);
+      expect(CanonicalEventSchema.safeParse(ev[0]).success).toBe(true);
+      expect(ev[0]).toMatchObject({ entity_id: 'user-down', provider_id: 'strataswitch', payload: { status: 'FAILED', failure_code: 'PROVIDER_UNAVAILABLE', rejection_reasons: [] } });
+    });
+
+    it('a vendor refusing the request itself is FAILED / REQUEST_REJECTED, with no fallback', async () => {
+      s.sandbox.chaos.configure('sumsub', { failNext: 1, failStatus: 400 });
+      const id = await submitKyc('DE', 'user-bad');
+      await s.deliver();
+      expect(await txn(id)).toMatchObject({ status: 'FAILED', failureCode: 'PROVIDER_REJECTED' });
+      expect(s.coreEvents('core.events.kyc')[0]).toMatchObject({ payload: { status: 'FAILED', failure_code: 'REQUEST_REJECTED' } });
+      expect(received('onfido')).toBe(0);
+    });
   });
 
   describe('through the real broker', () => {

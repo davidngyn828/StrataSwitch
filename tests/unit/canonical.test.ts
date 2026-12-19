@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CanonicalEventSchema,
+  IdentityVerificationSchema,
+  KYC_TERMINAL_STATUSES,
   InitiateVerificationRequestSchema,
   PaymentTransferRequestSchema,
   PaymentTransferSchema,
@@ -142,5 +144,21 @@ describe('CanonicalEvent', () => {
   it('rejects an unknown event_type and wrong schema_version', () => {
     expect(CanonicalEventSchema.safeParse({ ...kycEvent, event_type: 'kyc.foo' }).success).toBe(false);
     expect(CanonicalEventSchema.safeParse({ ...kycEvent, schema_version: 2 }).success).toBe(false);
+  });
+});
+
+describe('KYC FAILED status', () => {
+  const base = {
+    verification_id: '3f2b8c1e-6a4d-4e1b-9c55-0a1b2c3d4e5f', external_user_id: 'u1', subject_type: 'INDIVIDUAL', provider_id: 'strataswitch',
+    provider_reference: 'none', created_at: now, updated_at: now,
+  };
+  it('requires a failure_code, and only allows one, when FAILED', () => {
+    expect(IdentityVerificationSchema.safeParse({ ...base, status: 'FAILED' }).success).toBe(false);
+    expect(IdentityVerificationSchema.safeParse({ ...base, status: 'FAILED', failure_code: 'PROVIDER_UNAVAILABLE' }).success).toBe(true);
+    expect(IdentityVerificationSchema.safeParse({ ...base, status: 'REJECTED', failure_code: 'PROVIDER_UNAVAILABLE' }).success).toBe(false);
+    expect(IdentityVerificationSchema.safeParse({ ...base, status: 'FAILED', failure_code: 'nope' }).success).toBe(false);
+  });
+  it('is terminal', () => {
+    expect(KYC_TERMINAL_STATUSES).toContain('FAILED');
   });
 });

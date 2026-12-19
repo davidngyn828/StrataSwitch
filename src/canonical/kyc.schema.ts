@@ -15,11 +15,24 @@ export const KycStatusSchema = z.enum([
   'APPROVED',
   'REJECTED',
   'ACTION_REQUIRED',
+  /**
+   * The verification could not be carried out (vendors unavailable, request refused as malformed).
+   * Says nothing about the person: unlike REJECTED it is not an identity decision, and Core may submit a new request.
+   */
+  'FAILED',
 ]);
 export type KycStatus = z.infer<typeof KycStatusSchema>;
 
 /** Terminal states never transition again (late/out-of-order events must be ignored). */
-export const KYC_TERMINAL_STATUSES: readonly KycStatus[] = ['APPROVED', 'REJECTED'];
+export const KYC_TERMINAL_STATUSES: readonly KycStatus[] = ['APPROVED', 'REJECTED', 'FAILED'];
+
+export const KycFailureCodeSchema = z.enum([
+  /** Every capable vendor was down / rate limited / circuit-open for the whole retry budget. */
+  'PROVIDER_UNAVAILABLE',
+  /** A vendor refused the request itself (validation, auth); retrying the same input will not help. */
+  'REQUEST_REJECTED',
+]);
+export type KycFailureCode = z.infer<typeof KycFailureCodeSchema>;
 
 export const KycDocumentTypeSchema = z.enum([
   'PASSPORT',
@@ -102,10 +115,15 @@ export const IdentityVerificationSchema = z.object({
     .default([]),
   risk: RiskScoreSchema.optional(),
   rejection_reasons: z.array(KycRejectionReasonSchema).default([]),
+  /** Why it could not be performed; present iff status = FAILED. */
+  failure_code: KycFailureCodeSchema.optional(),
   /** What the user must do next when status = ACTION_REQUIRED. */
   required_actions: z.array(z.string()).default([]),
   created_at: IsoDateTimeSchema,
   updated_at: IsoDateTimeSchema,
+}).superRefine((v, ctx) => {
+  if (v.status === 'FAILED' && !v.failure_code) ctx.addIssue({ code: 'custom', path: ['failure_code'], message: 'failure_code required when FAILED' });
+  if (v.status !== 'FAILED' && v.failure_code) ctx.addIssue({ code: 'custom', path: ['failure_code'], message: 'failure_code only allowed when FAILED' });
 });
 export type IdentityVerification = z.infer<typeof IdentityVerificationSchema>;
 

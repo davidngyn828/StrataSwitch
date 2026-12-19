@@ -278,7 +278,7 @@ export class OutboundWorker {
       circuitKey: (p) => kycCircuitKey(p),
       rateLimit: (p) => limitFromCapabilities(registry.getKyc(p).capabilities),
       pinToUnresolvedVendor: false, // vendor-side idempotent: failing over is harmless
-      // Canonical KYC has no "error" status: only the "no provider covers this country" case maps cleanly.
+      // "No provider covers this country" is a decision (REJECTED); other failures are FAILED (could not be performed).
       noRoute: () => ({ kind: 'FAIL', code: 'NO_ROUTE', kycRejectReasons: ['UNSUPPORTED_COUNTRY'] }),
       rejected: () => ({ kind: 'FAIL', code: 'PROVIDER_REJECTED' }),
       exhausted: () => ({ kind: 'FAIL', code: 'ALL_PROVIDERS_UNAVAILABLE' }),
@@ -300,7 +300,8 @@ export class OutboundWorker {
           const state = verificationOf(row, req, { status: 'REJECTED', rejection_reasons: t.kycRejectReasons });
           return this.commit(row, { status: 'FAILED', state, failureCode: t.code, providerAttempts: log }, eventOf(state));
         }
-        return this.commit(row, { status: 'FAILED', failureCode: t.code, providerAttempts: log }); // no canonical event: see README
+        const state = verificationOf(row, req, { status: 'FAILED', failure_code: t.code === 'PROVIDER_REJECTED' ? 'REQUEST_REJECTED' : 'PROVIDER_UNAVAILABLE' });
+        return this.commit(row, { status: 'FAILED', state, failureCode: t.code, providerAttempts: log }, eventOf(state));
       },
     };
   }

@@ -123,7 +123,7 @@ fails with `RAIL_UNAVAILABLE`. "No capable provider" fails immediately with `UNS
 key behind its own backing-off message, and sends `event_id` as a header for consumer-side dedup.
 
 **Known gaps (deliberate, see Milestone 5/6)**
-- Canonical KYC has no "error" status, so KYC failures other than "country not covered" produce no `kyc.updated` event (Core can poll `GET /v1/orchestrate/transactions/:id`). Decide whether to add one.
+- ~~Canonical KYC has no failure status~~ — added: `FAILED` (see below).
 - `NEEDS_RECONCILIATION` emits no event and no reconciliation job exists yet.
 - Retry backoff sleeps inside the handler, which delays other commands on the same partition.
 - `KafkaBroker` / `npm run worker` are not covered by automated tests (no Docker here); everything else runs against the in-memory broker.
@@ -162,3 +162,12 @@ curl -X PATCH :3000/admin/routes -H "x-admin-key: $KEY" -H 'content-type: applic
 Note: a target's other weighted targets are *alternates* the router may spill to when the selected one is rate-limited or its circuit is open.
 
 `tests/integration/failover.test.ts` proves: 5 failures trip a breaker and the 6th request goes to the fallback untouched; 5 parallel identical webhooks (even redelivered concurrently to the worker) change state once; a mid-flight Sumsub→Onfido flip under 60 concurrent requests drops none.
+
+## KYC outcomes: `REJECTED` vs `FAILED`
+
+`REJECTED` is a decision about the person (or a country we cannot serve: `UNSUPPORTED_COUNTRY`). `FAILED` means the verification **could not be carried out** and says nothing about the person; Core may submit a new request. Both are terminal and emit `kyc.updated`.
+
+| `failure_code` (required iff `FAILED`) | Meaning |
+|---|---|
+| `PROVIDER_UNAVAILABLE` | every capable vendor was down / rate limited / circuit-open for the whole retry budget |
+| `REQUEST_REJECTED` | a vendor refused the request itself (4xx); retrying the same input will not help |
