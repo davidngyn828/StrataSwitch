@@ -1,6 +1,9 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { Env } from '../config/env.js';
+import type { WebhookGateway } from '../engine/webhook-gateway.js';
+import { adminRoutes, type AdminDeps } from './admin.routes.js';
 import { orchestrateRoutes, type OrchestrateDeps } from './orchestrate.routes.js';
+import { webhookRoutes } from './webhooks.routes.js';
 
 export interface AppDeps {
   env: Pick<Env, 'LOG_LEVEL' | 'NODE_ENV'>;
@@ -8,9 +11,13 @@ export interface AppDeps {
   readiness?: Record<string, () => Promise<unknown>>;
   /** When provided, the orchestration endpoints are mounted. */
   orchestrate?: OrchestrateDeps;
+  /** When provided, `POST /webhooks/inbound/:provider` is mounted. */
+  webhooks?: WebhookGateway;
+  /** When provided, `/admin/*` is mounted behind `x-admin-key`. */
+  admin?: AdminDeps;
 }
 
-export function buildApp({ env, readiness = {}, orchestrate }: AppDeps): FastifyInstance {
+export function buildApp({ env, readiness = {}, orchestrate, webhooks, admin }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger: env.NODE_ENV === 'test' ? false : { level: env.LOG_LEVEL },
     // Webhook signatures are computed over raw bytes; routes added later will opt into raw body.
@@ -38,6 +45,8 @@ export function buildApp({ env, readiness = {}, orchestrate }: AppDeps): Fastify
   });
 
   if (orchestrate) void app.register(orchestrateRoutes(orchestrate));
+  if (webhooks) void app.register(webhookRoutes(webhooks));
+  if (admin) void app.register(adminRoutes(admin));
 
   return app;
 }

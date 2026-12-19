@@ -14,6 +14,15 @@ export class ProviderRegistry {
     return this;
   }
 
+  /** Any provider by id, or undefined (webhook paths come from the internet: never throw on a typo). */
+  get(id: string): IKycProvider | IPaymentRailProvider | undefined {
+    return this.kyc.get(id) ?? this.payments.get(id);
+  }
+
+  ids(): string[] {
+    return [...this.kyc.keys(), ...this.payments.keys()];
+  }
+
   getKyc(id: string): IKycProvider {
     const p = this.kyc.get(id);
     if (!p) throw new Error(`unknown KYC provider: ${id}`);

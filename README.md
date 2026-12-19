@@ -9,7 +9,7 @@ webhooks, rate limits and outages out of Fintech Core business logic.
 - [x] **Milestone 2** – provider adapters & chaos sandbox
 - [x] **Milestone 3** – circuit breaker, rate limiter, idempotency
 - [x] **Milestone 4** – outbox relay, orchestrator, router
-- [ ] Milestone 5 – webhook ingestion & normalisation
+- [x] **Milestone 5** – webhook ingestion, normalisation, DLQ
 - [ ] Milestone 6 – failover / hot-swap integration tests
 
 ## Quick start
@@ -127,3 +127,16 @@ key behind its own backing-off message, and sends `event_id` as a header for con
 - `NEEDS_RECONCILIATION` emits no event and no reconciliation job exists yet.
 - Retry backoff sleeps inside the handler, which delays other commands on the same partition.
 - `KafkaBroker` / `npm run worker` are not covered by automated tests (no Docker here); everything else runs against the in-memory broker.
+
+## Webhooks (Flow 2)
+
+`POST /webhooks/inbound/:provider` → verify signature on the **raw bytes** → dedup → archive + stage → `202`.
+Vendors must get a fast answer; all real work happens asynchronously.
+
+1. **Verify**: forged/unsigned requests get `401` and are archived as `REJECTED` (secrets in headers redacted). They never claim a dedup slot.
+2. **Dedup**: Redis `SET NX` on the vendor event id (Onfido has none → payload hash), backed by a partial unique index in Postgres (`signature_valid`), so a Redis outage or flush cannot cause double processing. Duplicates get `200`.
+3. **Archive + stage** in one transaction: `webhook_audit_logs` row plus an outbox message on `webhooks.raw.<provider>`, partitioned by the vendor reference (per-entity ordering).
+4. **`WebhookWorker`** looks up the transaction by `(provider, reference)`, normalises through the adapter, then applies transition rules (`src/engine/transitions.ts`): terminal states are final (`SETTLED` may only become `RETURNED`), nothing regresses, and events older than the last applied **vendor** timestamp are ignored. The update is an optimistic-locked write that also stages the canonical event on `core.events.*`.
+5. **Failures**: a webhook that beats our own commit is retried (transient); malformed/mismatched ones go straight to the DLQ; transient failures dead-letter after `maxAttempts` (5). Dead letters keep the raw payload.
+
+**Operator API** (requires `ADMIN_API_KEY`, sent as `x-admin-key`): `GET /admin/dlq?provider=&limit=` and `POST /admin/dlq/replay` with `{ids?, provider?, limit?}` (at least one filter required). Replay is safe: normalisation is idempotent.

@@ -13,6 +13,8 @@ const EnvSchema = z.object({
     .min(1)
     .transform((s) => s.split(',').map((b) => b.trim()).filter(Boolean)),
   KAFKA_CLIENT_ID: z.string().default('strataswitch'),
+  /** Enables /admin/*. Unset = admin API off. */
+  ADMIN_API_KEY: z.string().min(16).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

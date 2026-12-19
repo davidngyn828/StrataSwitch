@@ -6,7 +6,10 @@ import {
   CircuitBreaker, createRedis, DbPolicyStore, IdempotencyService, TokenBucketRateLimiter, RouterService, CommandIntake,
   paymentCircuitKey, type CircuitBreakerConfig, type Redis,
 } from '../../src/engine/index.js';
-import { ALL_COMMAND_TOPICS, InMemoryBroker, OutboundWorker, OutboxRelay, type BrokerMessage, type OutboundWorkerConfig } from '../../src/messaging/index.js';
+import { ALL_COMMAND_TOPICS, InMemoryBroker, OutboundWorker, OutboxRelay, WebhookWorker, type BrokerMessage, type OutboundWorkerConfig, type WebhookWorkerConfig } from '../../src/messaging/index.js';
+import { buildApp } from '../../src/api/app.js';
+import { DlqService, WebhookDeduper, WebhookGateway } from '../../src/engine/index.js';
+import { rawWebhookTopic } from '../../src/canonical/index.js';
 import { startSandbox, type Sandbox } from './harness.js';
 import { startTestDb } from './pg.js';
 import { uniquePrefix } from './redis.js';
@@ -23,6 +26,7 @@ export const DEFAULT_POLICIES: NewRoutingPolicy[] = [
 export interface StackOptions {
   breaker?: Partial<CircuitBreakerConfig>;
   worker?: Partial<OutboundWorkerConfig>;
+  webhooks?: Partial<WebhookWorkerConfig>;
   policies?: NewRoutingPolicy[] | null;
   brokerPartitions?: number;
 }
@@ -57,6 +61,19 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
     config: { maxRounds: 3, maxRateWaitMs: 0, ...opts.worker },
   });
 
+  const deduper = new WebhookDeduper(redis, { prefix });
+  const gateway = new WebhookGateway({ db: t.db, registry, deduper });
+  const dlq = new DlqService(t.db);
+  const webhookWorker = new WebhookWorker({ db: t.db, registry, sleep: async () => {}, config: { maxAttempts: 3, ...opts.webhooks } });
+  const ADMIN_KEY = 'admin-key-0123456789abcdef';
+  const app = buildApp({
+    env: { LOG_LEVEL: 'silent', NODE_ENV: 'test' },
+    orchestrate: { intake, db: t.db }, webhooks: gateway, admin: { apiKey: ADMIN_KEY, dlq },
+  });
+  await app.listen({ port: 0, host: '127.0.0.1' });
+  const appUrl = `http://127.0.0.1:${(app.server.address() as { port: number }).port}`;
+  const hookUrl = (provider: string) => `${appUrl}/webhooks/inbound/${provider}`;
+
   const seed = async (rows = opts.policies === undefined ? DEFAULT_POLICIES : opts.policies ?? []) => {
     if (rows.length) await t.db.insert(routingPolicies).values(rows);
   };
@@ -70,6 +87,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
     clock.frozen = null;
     broker.reset();
     delivered.clear();
+    webhookDelivered.clear();
   };
 
   /** Relay → deliver every not-yet-delivered command to the worker. Returns errors the worker threw (redeliveries). */
@@ -95,12 +113,38 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
     return errors;
   };
 
+  /** Relay → webhook worker for raw webhooks not yet handled (or all of them again with `again`). */
+  const webhookDelivered = new Set<string>();
+  const deliverWebhooks = async (again = false): Promise<Array<{ outcome?: string; error?: unknown }>> => {
+    await relay.flush();
+    const results: Array<{ outcome?: string; error?: unknown }> = [];
+    for (const m of registry.ids().flatMap((id) => broker.messages(rawWebhookTopic(id)))) {
+      const id = `${m.topic}/${m.partition}/${m.offset}`;
+      if (!again && webhookDelivered.has(id)) continue;
+      webhookDelivered.add(id);
+      results.push(await webhookWorker.handle(m).then((outcome) => ({ outcome }), (error: unknown) => ({ error })));
+    }
+    await relay.flush();
+    return results;
+  };
+
+  /** Ask the sandbox vendor to mutate a resource and POST a signed webhook to our real gateway. */
+  const emit = async (vendor: string, reference: string, state: Record<string, unknown>, o: { copies?: number; occurredAt?: string; eventId?: string } = {}) => {
+    const res = await fetch(`${sandbox.baseUrl}/__sandbox/${vendor}/webhooks`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ callback_url: hookUrl(vendor), reference, state, copies: o.copies ?? 1, occurred_at: o.occurredAt, event_id: o.eventId }),
+    });
+    return (await res.json()) as { statuses: number[] };
+  };
+
   const coreEvents = (topic: 'core.events.payment' | 'core.events.kyc') => broker.messages(topic).map((m) => JSON.parse(m.value));
 
   return {
     db: t.db, sandbox, redis, registry, breaker, limiter, policies, router, idempotency, intake, broker, relay, worker,
+    app, appUrl, hookUrl, gateway, deduper, dlq, webhookWorker, ADMIN_KEY, deliverWebhooks, emit,
     clock, prefix, seed, reset, deliver, redeliverAll, coreEvents, paymentCircuitKey,
     async close() {
+      await app.close();
       await sandbox.close();
       redis.disconnect();
       await t.close();

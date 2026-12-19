@@ -59,8 +59,10 @@ export const transactions = pgTable(
     /** Ordered log of {provider, outcome, at, reason} incl. fallbacks, for audit. */
     providerAttempts: jsonb('provider_attempts').notNull().default(sql`'[]'::jsonb`),
     failureCode: text('failure_code'),
-    /** Optimistic concurrency / ordering guard for out-of-order vendor events. */
+    /** Optimistic concurrency guard: writers update `where version = <read version>`. */
     version: integer('version').notNull().default(0),
+    /** Vendor `occurred_at` of the newest applied webhook; older events are stale (out of order). */
+    lastEventAt: timestamp('last_event_at', { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -149,6 +151,10 @@ export const webhookAuditLogs = pgTable(
     signatureValid: boolean('signature_valid').notNull(),
     status: webhookStatusEnum('status').notNull().default('RECEIVED'),
     error: text('error'),
+    /** Failed normalisation attempts so far (transient failures retry, then DLQ). */
+    attempts: integer('attempts').notNull().default(0),
+    /** Our record this webhook was applied to, once known. */
+    transactionId: uuid('transaction_id'),
     duplicateCount: integer('duplicate_count').notNull().default(0),
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
     processedAt: timestamp('processed_at', { withTimezone: true }),

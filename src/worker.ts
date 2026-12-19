@@ -2,8 +2,8 @@ import { buildRegistry } from './config/providers.js';
 import { loadEnv } from './config/env.js';
 import { createDb } from './db/client.js';
 import { CircuitBreaker, createRedis, DbPolicyStore, RouterService, TokenBucketRateLimiter } from './engine/index.js';
-import { ALL_COMMAND_TOPICS, CORE_EVENT_TOPICS, KafkaBroker, OutboundWorker, OutboxRelay } from './messaging/index.js';
-import { CANONICAL_EVENT_TOPICS } from './canonical/index.js';
+import { ALL_COMMAND_TOPICS, CORE_EVENT_TOPICS, KafkaBroker, OutboundWorker, OutboxRelay, WebhookWorker } from './messaging/index.js';
+import { CANONICAL_EVENT_TOPICS, rawWebhookTopic, WEBHOOK_DLQ_TOPIC } from './canonical/index.js';
 
 /**
  * Background process: outbox relay (DB → Kafka) + outbound command worker (Kafka → vendors).
@@ -22,18 +22,23 @@ const worker = new OutboundWorker({
 });
 
 const kafka = new KafkaBroker({ brokers: env.KAFKA_BROKERS, clientId: env.KAFKA_CLIENT_ID });
-await kafka.ensureTopics([...ALL_COMMAND_TOPICS, ...CORE_EVENT_TOPICS, ...new Set(Object.values(CANONICAL_EVENT_TOPICS))]);
+const rawTopics = registry.ids().map(rawWebhookTopic);
+await kafka.ensureTopics([...ALL_COMMAND_TOPICS, ...CORE_EVENT_TOPICS, ...new Set(Object.values(CANONICAL_EVENT_TOPICS)), ...rawTopics, WEBHOOK_DLQ_TOPIC]);
 
 const producer = kafka.producer();
 const relay = new OutboxRelay(db, producer, { onError: (err) => console.error('outbox relay error', err) });
 const consumer = kafka.consumer();
+const webhookConsumer = kafka.consumer();
+const webhookWorker = new WebhookWorker({ db, registry, log: (msg, ctx) => console.warn(msg, ctx ?? {}) });
 
 relay.start();
 await consumer.start({ groupId: 'strataswitch-outbound', topics: [...ALL_COMMAND_TOPICS], handler: (m) => worker.handle(m) });
+await webhookConsumer.start({ groupId: 'strataswitch-webhooks', topics: rawTopics, handler: async (m) => void (await webhookWorker.handle(m)) });
 console.log('worker running');
 
 const shutdown = async () => {
   await consumer.stop();
+  await webhookConsumer.stop();
   await relay.stop();
   await producer.close();
   redis.disconnect();

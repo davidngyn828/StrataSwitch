@@ -14,6 +14,7 @@ import type { CircuitBreaker } from '../engine/circuit-breaker.js';
 import { executeChain, type AttemptRecord, type ChainResult } from '../engine/fallback.js';
 import type { AnyPgDb } from '../engine/idempotency.service.js';
 import type { TokenBucketRateLimiter } from '../engine/rate-limiter.js';
+import { KYC_TXN_STATUS, PAYMENT_TXN_STATUS } from '../engine/status-maps.js';
 import { kycCircuitKey, NoRouteError, paymentCircuitKey, type RouteDecision, type RouterService } from '../engine/router.service.js';
 import type { BrokerMessage } from './broker.js';
 import { enqueueOutbox } from './outbox.js';
@@ -50,9 +51,6 @@ export interface OutboundWorkerDeps {
 }
 
 const CommandSchema = z.object({ transaction_id: z.string().uuid(), domain: z.enum(['PAYMENT', 'KYC']) });
-
-const PAYMENT_TXN_STATUS = { QUEUED: 'QUEUED', SUBMITTED: 'SUBMITTED', PENDING: 'PENDING', SETTLED: 'COMPLETED', FAILED: 'FAILED', RETURNED: 'FAILED' } as const;
-const KYC_TXN_STATUS = { PENDING: 'SUBMITTED', IN_REVIEW: 'PENDING', ACTION_REQUIRED: 'PENDING', APPROVED: 'COMPLETED', REJECTED: 'COMPLETED' } as const;
 
 type Terminal =
   | { kind: 'SUCCESS'; providerId: string; update: PaymentUpdate | KycUpdate }
