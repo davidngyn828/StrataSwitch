@@ -41,7 +41,7 @@ const sweeper = setInterval(() => {
     (err) => console.error('reconciliation sweep failed', err),
   );
 }, 30_000);
-await consumer.start({ groupId: 'strataswitch-outbound', topics: [...ALL_COMMAND_TOPICS], handler: (m) => worker.handle(m) });
+await consumer.start({ groupId: 'strataswitch-outbound', topics: [...ALL_COMMAND_TOPICS], handler: async (m) => void (await worker.handle(m)) });
 await webhookConsumer.start({ groupId: 'strataswitch-webhooks', topics: rawTopics, handler: async (m) => void (await webhookWorker.handle(m)) });
 console.log('worker running');
 

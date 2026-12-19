@@ -18,18 +18,16 @@ import { KYC_TXN_STATUS, PAYMENT_TXN_STATUS } from '../engine/status-maps.js';
 import { kycCircuitKey, NoRouteError, paymentCircuitKey, type RouteDecision, type RouterService } from '../engine/router.service.js';
 import type { BrokerMessage } from './broker.js';
 import { enqueueOutbox } from './outbox.js';
-import { OPS_TOPICS } from './topics.js';
+import { COMMAND_TOPICS, OPS_TOPICS } from './topics.js';
 
 /** Origin of events StrataSwitch itself generates (no vendor involved). */
 export const SYSTEM_PROVIDER_ID = 'strataswitch';
 
-/** Thrown to make the broker redeliver the command (after our own backoff). */
-export class RetryLaterError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RetryLaterError';
-  }
-}
+/**
+ * What a handled command did. `RETRY` means a delayed copy of the command was scheduled through the outbox; the handler
+ * returns immediately (offset committed) instead of sleeping or throwing, so one struggling vendor never stalls a partition.
+ */
+export type OutboundOutcome = 'DONE' | 'RETRY' | 'IGNORED';
 
 export interface OutboundWorkerConfig {
   /** Failed delivery rounds (all-candidates-failed, or ambiguous) before giving up. */
@@ -47,7 +45,6 @@ export interface OutboundWorkerDeps {
   limiter: TokenBucketRateLimiter;
   config?: Partial<OutboundWorkerConfig>;
   now?: () => Date;
-  sleep?: (ms: number) => Promise<void>;
   log?: (msg: string, ctx?: Record<string, unknown>) => void;
 }
 
@@ -84,33 +81,37 @@ interface DomainOps<Req> {
 export class OutboundWorker {
   private readonly cfg: OutboundWorkerConfig;
   private readonly now: () => Date;
-  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(private readonly d: OutboundWorkerDeps) {
     this.cfg = { maxRounds: 5, retryBaseMs: 200, retryMaxMs: 5_000, maxRateWaitMs: 250, ...d.config };
     this.now = d.now ?? (() => new Date());
-    this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  /** Broker handler. Resolve = commit offset; throw = redeliver. */
-  async handle(msg: BrokerMessage): Promise<void> {
+  /** Broker handler. Always resolves on a handled message (commit offset); a throw is only for unexpected faults. */
+  async handle(msg: BrokerMessage): Promise<OutboundOutcome> {
     const parsed = CommandSchema.safeParse(safeJson(msg.value));
     if (!parsed.success) {
       this.d.log?.('dropping malformed command', { offset: msg.offset });
-      return; // poison message: retrying can't help
+      return 'IGNORED'; // poison message: retrying can't help
     }
     const { transaction_id, domain } = parsed.data;
     const [row] = await this.d.db.select().from(transactions).where(eq(transactions.id, transaction_id));
-    if (!row) return this.d.log?.('command for unknown transaction', { transaction_id });
-    if (row.status !== 'QUEUED') return; // already handled: redelivery / duplicate publish
+    if (!row) {
+      this.d.log?.('command for unknown transaction', { transaction_id });
+      return 'IGNORED';
+    }
+    if (row.status !== 'QUEUED') return 'IGNORED'; // already handled: redelivery / duplicate publish
 
-    if (domain === 'PAYMENT') await this.drive(row, this.paymentOps());
-    else await this.drive(row, this.kycOps());
+    return domain === 'PAYMENT' ? this.drive(row, this.paymentOps()) : this.drive(row, this.kycOps());
   }
 
   // ---------------------------------------------------------------- generic driver
 
-  private async drive<Req>(row: Transaction, ops: DomainOps<Req>): Promise<void> {
+  private async drive<Req>(row: Transaction, ops: DomainOps<Req>): Promise<'DONE' | 'RETRY'> {
+    const fin = async (...a: Parameters<DomainOps<Req>['finalize']>) => {
+      await ops.finalize(...a);
+      return 'DONE' as const;
+    };
     const req = ops.parse(row);
     const log: AttemptRecord[] = [...((row.providerAttempts as AttemptRecord[]) ?? [])];
     // Rounds count from the last reconciler re-queue: each reconciliation sweep gets a fresh retry budget.
@@ -119,10 +120,10 @@ export class OutboundWorker {
       return log.slice(since + 1).filter((a) => a.outcome === 'ROUND_FAILED' || a.outcome === 'AMBIGUOUS').length;
     };
     const writeOff = log.findLast((a) => a.outcome === 'WRITE_OFF');
-    if (writeOff) return ops.finalize(row, req, log, { kind: 'FAIL', code: 'RECONCILIATION_WRITE_OFF', paymentCode: 'PROVIDER_ERROR', message: writeOff.reason ?? 'written off by operator' });
+    if (writeOff) return fin(row, req, log, { kind: 'FAIL', code: 'RECONCILIATION_WRITE_OFF', paymentCode: 'PROVIDER_ERROR', message: writeOff.reason ?? 'written off by operator' });
     const unresolved = ops.pinToUnresolvedVendor ? [...log].reverse().find((a) => a.outcome === 'IN_FLIGHT' || a.outcome === 'AMBIGUOUS')?.provider : undefined;
 
-    if (failedRounds() >= this.cfg.maxRounds) return ops.finalize(row, req, log, unresolved ? { kind: 'RECONCILE' } : ops.exhausted(false));
+    if (failedRounds() >= this.cfg.maxRounds) return fin(row, req, log, unresolved ? { kind: 'RECONCILE' } : ops.exhausted(false));
 
     let candidates: string[];
     if (unresolved) {
@@ -132,12 +133,12 @@ export class OutboundWorker {
         candidates = (await ops.route(req)).candidates.map((c) => c.providerId);
       } catch (err) {
         if (!(err instanceof NoRouteError)) throw err;
-        if (!err.transient) return ops.finalize(row, req, log, ops.noRoute());
+        if (!err.transient) return fin(row, req, log, ops.noRoute());
         // Everything capable is behind an open circuit: an outage, not an unsupported request.
         log.push({ provider: '*', outcome: 'ROUND_FAILED', kind: 'ALL_CIRCUITS_OPEN', at: this.now().toISOString() });
         await this.d.db.update(transactions).set({ providerAttempts: log }).where(eq(transactions.id, row.id));
-        if (failedRounds() >= this.cfg.maxRounds) return ops.finalize(row, req, log, ops.exhausted(false));
-        return this.retryLater(failedRounds(), 'all capable providers are circuit-open');
+        if (failedRounds() >= this.cfg.maxRounds) return fin(row, req, log, ops.exhausted(false));
+        return this.retryLater(row, failedRounds(), 'all capable providers are circuit-open');
       }
     }
 
@@ -165,23 +166,37 @@ export class OutboundWorker {
 
     switch (result.kind) {
       case 'OK':
-        return ops.finalize(row, req, log, { kind: 'SUCCESS', providerId: result.providerId, update: result.result });
+        return fin(row, req, log, { kind: 'SUCCESS', providerId: result.providerId, update: result.result });
       case 'REJECTED':
-        return ops.finalize(row, req, log, ops.rejected());
+        return fin(row, req, log, ops.rejected());
       case 'AMBIGUOUS':
-        if (failedRounds() >= this.cfg.maxRounds) return ops.finalize(row, req, log, { kind: 'RECONCILE' });
-        return this.retryLater(failedRounds(), `ambiguous outcome from ${result.providerId}: ${result.error.kind}`);
+        if (failedRounds() >= this.cfg.maxRounds) return fin(row, req, log, { kind: 'RECONCILE' });
+        return this.retryLater(row, failedRounds(), `ambiguous outcome from ${result.providerId}: ${result.error.kind}`);
       case 'EXHAUSTED':
         log.push({ provider: '*', outcome: 'ROUND_FAILED', at: this.now().toISOString() });
         await persist();
-        if (failedRounds() >= this.cfg.maxRounds) return ops.finalize(row, req, log, unresolved ? { kind: 'RECONCILE' } : ops.exhausted(false));
-        return this.retryLater(failedRounds(), unresolved ? `pinned vendor ${unresolved} unavailable` : 'all providers failed');
+        if (failedRounds() >= this.cfg.maxRounds) return fin(row, req, log, unresolved ? { kind: 'RECONCILE' } : ops.exhausted(false));
+        return this.retryLater(row, failedRounds(), unresolved ? `pinned vendor ${unresolved} unavailable` : 'all providers failed');
     }
   }
 
-  private async retryLater(rounds: number, why: string): Promise<never> {
-    await this.sleep(Math.min(this.cfg.retryMaxMs, this.cfg.retryBaseMs * 2 ** Math.max(0, rounds - 1)));
-    throw new RetryLaterError(why);
+  /**
+   * Schedule the next attempt through the outbox (exponential backoff) and return, rather than sleeping inside the
+   * handler. The delayed copy is a normal command: if this process dies before the offset is committed the original is
+   * redelivered too, and the status guard + the round budget in `providerAttempts` keep the extra copy harmless.
+   */
+  private async retryLater(row: Transaction, rounds: number, why: string): Promise<'RETRY'> {
+    const delayMs = Math.min(this.cfg.retryMaxMs, this.cfg.retryBaseMs * 2 ** Math.max(0, rounds - 1));
+    this.d.log?.('retry scheduled', { transaction: row.id, in_ms: delayMs, why });
+    await this.d.db.transaction((tx) =>
+      enqueueOutbox(tx, {
+        aggregateType: `transaction.${row.domain.toLowerCase()}`, aggregateId: row.id,
+        topic: row.domain === 'PAYMENT' ? COMMAND_TOPICS.payments : COMMAND_TOPICS.kyc,
+        partitionKey: row.entityId, payload: { transaction_id: row.id, domain: row.domain },
+        headers: { domain: row.domain, retry: String(rounds) }, availableAt: new Date(this.now().getTime() + delayMs),
+      }),
+    );
+    return 'RETRY';
   }
 
   // ---------------------------------------------------------------- shared persistence

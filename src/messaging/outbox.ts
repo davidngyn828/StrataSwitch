@@ -11,6 +11,8 @@ export interface OutboxMessage {
   partitionKey: string;
   payload: unknown;
   headers?: Record<string, string>;
+  /** Hold back publication until then (delayed retry). Later messages with the same topic+key wait behind it, preserving order. */
+  availableAt?: Date;
 }
 
 /**
@@ -27,6 +29,7 @@ export async function enqueueOutbox(tx: AnyPgDb, ...messages: OutboxMessage[]): 
       partitionKey: m.partitionKey,
       payload: m.payload,
       headers: m.headers ?? {},
+      ...(m.availableAt ? { nextAttemptAt: m.availableAt } : {}),
     })),
   );
 }

@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { CanonicalEventSchema } from '../../src/canonical/index.js';
 import { transactions } from '../../src/db/schema.js';
-import { RetryLaterError, ALL_COMMAND_TOPICS } from '../../src/messaging/index.js';
+import { ALL_COMMAND_TOPICS } from '../../src/messaging/index.js';
 import type { AttemptRecord } from '../../src/engine/index.js';
 import { redisAvailable, startTestRedis, type TestRedis } from '../helpers/redis.js';
 import { buildStack, kycBody, newKey, paymentBody, type Stack } from '../helpers/stack.js';
@@ -63,7 +63,7 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
     it('is idempotent on redelivery: a handled command never calls the vendor or emits twice', async () => {
       const id = await submitPayment();
       await s.deliver();
-      expect(await s.redeliverAll()).toEqual([]);
+      expect(await s.deliver()).toEqual([]);
       expect(created(A)).toBe(1);
       expect(s.coreEvents('core.events.payment')).toHaveLength(1);
       expect((await txn(id)).version).toBe(1);
@@ -71,8 +71,8 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
 
     it('ignores malformed commands and commands for unknown transactions instead of looping forever', async () => {
       const bad = { topic: 'commands.payments.outbound', partition: 0, offset: '0', key: 'x', headers: {} };
-      await expect(s.worker.handle({ ...bad, value: 'not json' })).resolves.toBeUndefined();
-      await expect(s.worker.handle({ ...bad, value: JSON.stringify({ transaction_id: crypto.randomUUID(), domain: 'PAYMENT' }) })).resolves.toBeUndefined();
+      await expect(s.worker.handle({ ...bad, value: 'not json' })).resolves.toBe('IGNORED');
+      await expect(s.worker.handle({ ...bad, value: JSON.stringify({ transaction_id: crypto.randomUUID(), domain: 'PAYMENT' }) })).resolves.toBe('IGNORED');
     });
   });
 
@@ -129,12 +129,12 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
 
       const errors = await s.deliver();
       expect(errors).toHaveLength(1);
-      expect(errors[0]).toBeInstanceOf(RetryLaterError);
+      expect(errors[0]).toBe('RETRY');
       expect(await txn(id)).toMatchObject({ status: 'QUEUED' });
       expect(await outcomes(id)).toEqual([`${A}:AMBIGUOUS`]);
       expect([created(A), created(B)]).toEqual([1, 0]); // it happened at A; B untouched
 
-      expect(await s.redeliverAll()).toEqual([]); // broker redelivery
+      expect(await s.deliver()).toEqual([]); // broker redelivery
       expect(await txn(id)).toMatchObject({ status: 'SUBMITTED', providerUsed: A });
       expect([created(A), created(B)]).toEqual([1, 0]); // still exactly one payment
       expect(s.coreEvents('core.events.payment')).toHaveLength(1);
@@ -144,7 +144,7 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       s.sandbox.chaos.configure(A, { latencyMs: 1500, failNext: 0 });
       const id = await submitPayment();
       const errors = await s.deliver();
-      expect(errors[0]).toBeInstanceOf(RetryLaterError);
+      expect(errors[0]).toBe('RETRY');
       expect(await outcomes(id)).toEqual([`${A}:AMBIGUOUS`]);
       expect(created(B)).toBe(0);
     });
@@ -167,14 +167,14 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       expect(await outcomes(id)).toEqual([`${A}:IN_FLIGHT`]); // the durable marker written before the call
 
       s.sandbox.chaos.configure(A, { down: true }); // A is now unavailable: a naive router would pick B and double-pay
-      const again = await s.redeliverAll();
-      expect(again[0]).toBeInstanceOf(RetryLaterError);
+      const again = await s.redeliverAll(); // the broker redelivers the very message whose handler crashed
+      expect(again[0]).toBe('RETRY');
       expect(created(B)).toBe(0);
       expect(received(B)).toBe(0);
       expect(await txn(id)).toMatchObject({ status: 'QUEUED' });
 
       s.sandbox.chaos.configure(A, { down: false }); // A recovers; same-vendor retry dedups on the idempotency key
-      expect(await s.redeliverAll()).toEqual([]);
+      expect(await s.deliver()).toEqual([]);
       expect(await txn(id)).toMatchObject({ status: 'SUBMITTED', providerUsed: A });
       expect([created(A), created(B)]).toEqual([1, 0]);
     });
@@ -183,8 +183,8 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       s.sandbox.chaos.configure(A, { failAfterCommit: 20 });
       const id = await submitPayment();
       for (let round = 0; round < 3; round++) {
-        const errors = round === 0 ? await s.deliver() : await s.redeliverAll();
-        if (round < 2) expect(errors[0]).toBeInstanceOf(RetryLaterError);
+        const errors = round === 0 ? await s.deliver() : await s.deliver();
+        if (round < 2) expect(errors[0]).toBe('RETRY');
         else expect(errors).toEqual([]); // gave up cleanly
       }
       expect(await txn(id)).toMatchObject({ status: 'NEEDS_RECONCILIATION' });
@@ -220,11 +220,11 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       s.sandbox.chaos.configure(B, { down: true });
       const id = await submitPayment();
       const r1 = await s.deliver();
-      const r2 = await s.redeliverAll();
-      expect(r1[0]).toBeInstanceOf(RetryLaterError);
-      expect(r2[0]).toBeInstanceOf(RetryLaterError);
+      const r2 = await s.deliver();
+      expect(r1[0]).toBe('RETRY');
+      expect(r2[0]).toBe('RETRY');
       expect(await txn(id)).toMatchObject({ status: 'QUEUED' });
-      expect(await s.redeliverAll()).toEqual([]);
+      expect(await s.deliver()).toEqual([]);
       expect(await txn(id)).toMatchObject({ status: 'FAILED', failureCode: 'RAIL_UNAVAILABLE' });
       expect(s.coreEvents('core.events.payment')[0]).toMatchObject({ payload: { status: 'FAILED', failure_code: 'RAIL_UNAVAILABLE' } });
     });
@@ -234,12 +234,12 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       await s.breaker.setOverride(s.paymentCircuitKey(B, 'SEPA_INST'), 'FORCE_OPEN');
       const id = await submitPayment();
       const errors = await s.deliver();
-      expect(errors[0]).toBeInstanceOf(RetryLaterError);
+      expect(errors[0]).toBe('RETRY');
       expect(await txn(id)).toMatchObject({ status: 'QUEUED', failureCode: null });
       expect(received(A) + received(B)).toBe(0);
 
       await s.breaker.setOverride(s.paymentCircuitKey(A, 'SEPA_INST'), null);
-      expect(await s.redeliverAll()).toEqual([]);
+      expect(await s.deliver()).toEqual([]);
       expect(await txn(id)).toMatchObject({ status: 'SUBMITTED', providerUsed: A });
     });
   });
@@ -280,7 +280,7 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
       s.sandbox.chaos.configure('sumsub', { down: true });
       s.sandbox.chaos.configure('onfido', { down: true });
       const id = await submitKyc('DE', 'user-down');
-      for (let i = 0; i < 6; i++) await (i === 0 ? s.deliver() : s.redeliverAll());
+      for (let i = 0; i < 6; i++) await (i === 0 ? s.deliver() : s.deliver());
       expect(await txn(id)).toMatchObject({ status: 'FAILED', failureCode: 'ALL_PROVIDERS_UNAVAILABLE' });
       const ev = s.coreEvents('core.events.kyc');
       expect(ev).toHaveLength(1);
@@ -302,7 +302,7 @@ describe.skipIf(!redisAvailable)('OutboundWorker – Flow 1 end to end', () => {
     it('intake → outbox → relay → broker → worker → outbox → core events, with a provider outage mid-stream', async () => {
       s.sandbox.chaos.configure(A, { down: true });
       const consumer = s.broker.consumer();
-      await consumer.start({ groupId: 'outbound-workers', topics: [...ALL_COMMAND_TOPICS], handler: (m) => s.worker.handle(m) });
+      await consumer.start({ groupId: 'outbound-workers', topics: [...ALL_COMMAND_TOPICS], handler: async (m) => void (await s.worker.handle(m)) });
       s.relay.start();
       try {
         const ids = [await submitPayment(), await submitPayment(), await submitKyc('DE'), await submitPayment()];

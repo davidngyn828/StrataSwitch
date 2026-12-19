@@ -3,7 +3,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { hmacSha256Hex } from '../../src/adapters/signing.js';
 import { CanonicalEventSchema, PaymentTransferRequestSchema } from '../../src/canonical/index.js';
 import { outboxEvents, transactions, webhookAuditLogs } from '../../src/db/schema.js';
-import { RetryLaterError } from '../../src/messaging/index.js';
 import { baselineTransfer } from '../helpers/harness.js';
 import { redisAvailable, startTestRedis, type TestRedis } from '../helpers/redis.js';
 import { buildStack, kycBody, newKey, paymentBody, type Stack } from '../helpers/stack.js';
@@ -247,11 +246,11 @@ describe.skipIf(!redisAvailable)('normalisation pipeline: vendor → gateway →
     await s.emit(A, providerReference, { status: 'ACSP' }, { occurredAt: iso(5) });
 
     const first = await s.deliverWebhooks();
-    expect(first[0]!.error).toBeInstanceOf(RetryLaterError);
+    expect(first).toEqual([{ outcome: 'RETRY' }]);
     expect((await audits())[0]).toMatchObject({ status: 'RECEIVED', attempts: 1 });
 
     const id = await linkTransaction(A, providerReference); // our commit lands
-    expect(await s.deliverWebhooks(true)).toEqual([{ outcome: 'APPLIED' }]);
+    expect(await s.deliverWebhooks()).toEqual([{ outcome: 'APPLIED' }]);
     expect(await txn(id)).toMatchObject({ status: 'PENDING' });
     expect(paymentEvents().map((e) => e.payload.status)).toEqual(['PENDING']);
   });
@@ -262,9 +261,9 @@ describe.skipIf(!redisAvailable)('normalisation pipeline: vendor → gateway →
       const { providerReference } = await s.registry.getPayment(A).initiateTransfer(req, { transferId: crypto.randomUUID() });
       await s.emit(A, providerReference, { status: 'ACSC' }, { occurredAt: iso(5) });
 
-      expect((await s.deliverWebhooks())[0]!.error).toBeInstanceOf(RetryLaterError); // attempt 1
-      expect((await s.deliverWebhooks(true))[0]!.error).toBeInstanceOf(RetryLaterError); // attempt 2
-      expect(await s.deliverWebhooks(true)).toEqual([{ outcome: 'DLQ' }]); // attempt 3 = maxAttempts
+      expect(await s.deliverWebhooks()).toEqual([{ outcome: 'RETRY' }]); // attempt 1
+      expect(await s.deliverWebhooks()).toEqual([{ outcome: 'RETRY' }]); // attempt 2
+      expect(await s.deliverWebhooks()).toEqual([{ outcome: 'DLQ' }]); // attempt 3 = maxAttempts
       const [row] = await audits();
       expect(row).toMatchObject({ status: 'DLQ', attempts: 3 });
       expect(row!.error).toMatch(/gave up after 3 attempts: no transaction for/);

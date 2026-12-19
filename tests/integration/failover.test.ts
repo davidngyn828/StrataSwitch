@@ -38,7 +38,7 @@ async function drain(maxRounds = 40): Promise<number> {
   let rounds = 0;
   for (let errors = await s.deliver(); errors.length && rounds < maxRounds; rounds++) {
     s.clock.frozen = t0 + (tick += 5_000);
-    errors = await s.redeliverAll();
+    errors = await s.deliver();
   }
   expect(rounds).toBeLessThan(maxRounds);
   return rounds;
@@ -191,7 +191,7 @@ describe.skipIf(!redisAvailable)('Milestone 6 – failover, dedup and hot-swap',
 
       // the operator flips 100% of SEPA to B while that command is mid-flight
       expect((await patchRoute({ domain: 'PAYMENT', name: 'sepa', targets: [{ provider: B, weight: 100 }], fallback_chain: [] })).statusCode).toBe(200);
-      expect(await s.redeliverAll()).toEqual([]);
+      expect(await s.deliver()).toEqual([]);
 
       expect(await txn(id)).toMatchObject({ status: 'SUBMITTED', providerUsed: A });
       expect(s.sandbox.vendors[A]!.createdCount() + s.sandbox.vendors[B]!.createdCount()).toBe(1); // exactly one payment exists

@@ -125,7 +125,7 @@ key behind its own backing-off message, and sends `event_id` as a header for con
 **Known gaps (deliberate, see Milestone 5/6)**
 - ~~Canonical KYC has no failure status~~ — added: `FAILED` (see below).
 - ~~`NEEDS_RECONCILIATION` has no event or job~~ — added (see *Reconciliation* below).
-- Retry backoff sleeps inside the handler, which delays other commands on the same partition.
+- ~~Retry backoff sleeps inside the handler~~ — fixed: retries are delayed outbox messages (see *Retries* below).
 - `KafkaBroker` / `npm run worker` are not covered by automated tests (no Docker here); everything else runs against the in-memory broker.
 
 ## Webhooks (Flow 2)
@@ -180,3 +180,12 @@ A payment/verification is parked when a vendor **may have executed it but we nev
 2. **Sweep** (`ReconciliationService.sweep`, every 30s in `npm run worker`, safe on many instances): after a backoff (1m, 2m, 4m… capped at 30m) the transaction is put back to `QUEUED` and the normal outbound worker re-runs it. It stays **pinned to the vendor that may have acted** and replays the same vendor-side idempotency key, so the vendor returns its existing record rather than creating a second one. The usual event is emitted (`payment.submitted`, …) and Core never sees the detour. Each sweep gets a fresh retry budget; the circuit breaker still applies, so keep the first delay ≥ the breaker cooldown.
 3. **Escalate** after `maxSweeps` (5) or once older than `maxAgeMs` (24h, the assumed vendor idempotency window: a replay after that could be a brand-new payment). It stays parked with `failure_code = RECONCILIATION_ESCALATED`, an `ops.reconciliation` `reconciliation.escalated` alert is raised, and automation stops.
 4. **Operators** (`x-admin-key`): `GET /admin/reconciliation`; `POST /admin/reconciliation/:id/retry` (one more attempt now, even if escalated); `POST /admin/reconciliation/:id/write-off` `{by, reason}` declares it `FAILED` (`RECONCILIATION_WRITE_OFF`) and emits the canonical failure event. Write off only after checking the vendor's own records.
+
+## Retries (no sleeping in handlers)
+
+Workers never sleep or throw to get a retry. When a command (or a webhook that beat our own commit) needs another attempt, the handler writes a **delayed copy** of the message to the outbox (`next_attempt_at = now + min(retryMaxMs, retryBaseMs · 2^(n-1))`) and returns `RETRY`, so the offset is committed and the partition keeps moving. The relay publishes the copy once it is due.
+
+- Delayed rows hold back later messages with the *same topic + key* (per-entity order is preserved) but nothing else.
+- Retry state lives in the database (`provider_attempts` rounds, `webhook_audit_logs.attempts`), so a crash loses nothing. If a process dies after scheduling but before committing the offset, the original is redelivered as well; the `QUEUED` guard, pinning and round budget make the extra copy harmless.
+- Defaults: outbound `retryBaseMs 200`, `retryMaxMs 5s`; webhooks use the same shape. Retries are bounded (`maxRounds` → fail / reconcile, `maxAttempts` → DLQ).
+- Handler results: outbound `DONE | RETRY | IGNORED`; webhooks `APPLIED | IGNORED | DLQ | SKIPPED | RETRY`. `RetryLaterError` no longer exists.

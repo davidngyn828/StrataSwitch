@@ -27,7 +27,7 @@ const later = (ms: number) => new Date(Date.now() + ms);
 /** Deliver the pending command, then broker-redeliver until the worker settles (success, failure or parked). */
 async function settle() {
   await s.deliver();
-  for (let i = 0; i < 3; i++) await s.redeliverAll();
+  for (let i = 0; i < 3; i++) await s.deliver();
 }
 
 /** A payment that A executed but never confirmed, until it is parked as NEEDS_RECONCILIATION. */

@@ -56,17 +56,18 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
   const idempotency = new IdempotencyService(t.db);
   const intake = new CommandIntake(t.db, idempotency);
   const broker = new InMemoryBroker(3, 5);
-  const relay = new OutboxRelay(t.db, broker.producer(), { baseBackoffMs: 0 });
+  /** Move `relayClock.at` forward to make delayed retries due; null = real time. */
+  const relayClock = { at: null as number | null };
+  const relay = new OutboxRelay(t.db, broker.producer(), { baseBackoffMs: 0, now: () => new Date(relayClock.at ?? Date.now()) });
   const worker = new OutboundWorker({
-    db: t.db, registry, router, breaker, limiter, sleep: async () => {},
-    config: { maxRounds: 3, maxRateWaitMs: 0, ...opts.worker },
+    db: t.db, registry, router, breaker, limiter, config: { maxRounds: 3, maxRateWaitMs: 0, retryBaseMs: 0, retryMaxMs: 0, ...opts.worker },
   });
 
   const deduper = new WebhookDeduper(redis, { prefix });
   const gateway = new WebhookGateway({ db: t.db, registry, deduper });
   const dlq = new DlqService(t.db);
   const reconciliation = new ReconciliationService(t.db, { baseDelayMs: 1_000, maxDelayMs: 60_000, maxSweeps: 3, maxAgeMs: 3_600_000, ...opts.reconciliation });
-  const webhookWorker = new WebhookWorker({ db: t.db, registry, sleep: async () => {}, config: { maxAttempts: 3, ...opts.webhooks } });
+  const webhookWorker = new WebhookWorker({ db: t.db, registry, config: { maxAttempts: 3, retryBaseMs: 0, retryMaxMs: 0, ...opts.webhooks } });
   const ADMIN_KEY = 'admin-key-0123456789abcdef';
   const app = buildApp({
     env: { LOG_LEVEL: 'silent', NODE_ENV: 'test' },
@@ -87,6 +88,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
     await redis.flushdb();
     policies.invalidate();
     clock.frozen = null;
+    relayClock.at = null;
     broker.reset();
     delivered.clear();
     webhookDelivered.clear();
@@ -102,7 +104,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
       const id = `${m.topic}/${m.partition}/${m.offset}`;
       if (delivered.has(id)) continue;
       delivered.add(id);
-      await worker.handle(m).catch((e: unknown) => errors.push(e));
+      await worker.handle(m).then((o) => o === 'RETRY' && errors.push('RETRY'), (e: unknown) => errors.push(e));
     }
     await relay.flush();
     return errors;
@@ -110,7 +112,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
   /** Re-deliver every command again (what a broker does after a thrown handler). */
   const redeliverAll = async (): Promise<unknown[]> => {
     const errors: unknown[] = [];
-    for (const m of ALL_COMMAND_TOPICS.flatMap((topic) => broker.messages(topic))) await worker.handle(m).catch((e: unknown) => errors.push(e));
+    for (const m of ALL_COMMAND_TOPICS.flatMap((topic) => broker.messages(topic))) await worker.handle(m).then((o) => o === 'RETRY' && errors.push('RETRY'), (e: unknown) => errors.push(e));
     await relay.flush();
     return errors;
   };
@@ -144,7 +146,7 @@ export async function buildStack(redisUrl: string, opts: StackOptions = {}) {
   return {
     db: t.db, sandbox, redis, registry, breaker, limiter, policies, router, idempotency, intake, broker, relay, worker,
     app, appUrl, hookUrl, gateway, deduper, dlq, reconciliation, webhookWorker, ADMIN_KEY, deliverWebhooks, emit,
-    clock, prefix, seed, reset, deliver, redeliverAll, coreEvents, paymentCircuitKey,
+    clock, relayClock, prefix, seed, reset, deliver, redeliverAll, coreEvents, paymentCircuitKey,
     async close() {
       await app.close();
       await sandbox.close();

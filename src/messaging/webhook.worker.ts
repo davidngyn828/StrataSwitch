@@ -14,7 +14,6 @@ import { KYC_TXN_STATUS, PAYMENT_TXN_STATUS } from '../engine/status-maps.js';
 import { decideKyc, decidePayment, isStale, type Decision } from '../engine/transitions.js';
 import type { BrokerMessage } from './broker.js';
 import { enqueueOutbox } from './outbox.js';
-import { RetryLaterError } from './outbound.worker.js';
 
 /** Expected to resolve by itself (record not committed yet, concurrent writer): retry, don't dead-letter yet. */
 class TransientError extends Error {}
@@ -33,11 +32,10 @@ export interface WebhookWorkerDeps {
   registry: ProviderRegistry;
   config?: Partial<WebhookWorkerConfig>;
   now?: () => Date;
-  sleep?: (ms: number) => Promise<void>;
   log?: (msg: string, ctx?: Record<string, unknown>) => void;
 }
 
-export type WebhookOutcome = 'APPLIED' | 'IGNORED' | 'DLQ' | 'SKIPPED';
+export type WebhookOutcome = 'APPLIED' | 'IGNORED' | 'DLQ' | 'SKIPPED' | 'RETRY';
 
 /**
  * Flow 2, steps 3–4: raw vendor webhook → canonical event.
@@ -48,15 +46,13 @@ export type WebhookOutcome = 'APPLIED' | 'IGNORED' | 'DLQ' | 'SKIPPED';
 export class WebhookWorker {
   private readonly cfg: WebhookWorkerConfig;
   private readonly now: () => Date;
-  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(private readonly d: WebhookWorkerDeps) {
     this.cfg = { maxAttempts: 5, retryBaseMs: 100, retryMaxMs: 5_000, ...d.config };
     this.now = d.now ?? (() => new Date());
-    this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  /** Broker handler. Resolve = commit offset; throw (RetryLaterError) = redeliver. */
+  /** Broker handler. Always resolves for a handled message; transient failures schedule a delayed copy (`RETRY`) instead of sleeping. */
   async handle(msg: BrokerMessage): Promise<WebhookOutcome> {
     let parsed;
     try {
@@ -90,9 +86,18 @@ export class WebhookWorker {
         await this.deadLetter({ ...audit, attempts }, `gave up after ${attempts} attempts: ${reason}`);
         return 'DLQ';
       }
-      await this.d.db.update(webhookAuditLogs).set({ attempts, error: reason }).where(eq(webhookAuditLogs.id, audit.id)).catch(() => {});
-      await this.sleep(Math.min(this.cfg.retryMaxMs, this.cfg.retryBaseMs * 2 ** (attempts - 1)));
-      throw new RetryLaterError(`webhook ${audit.id}: ${reason}`);
+      // Count the attempt and schedule the next one atomically. The delayed copy keeps the same key, so it also holds
+      // back later webhooks for the same vendor reference (order preserved) without stalling any other partition key.
+      const delayMs = Math.min(this.cfg.retryMaxMs, this.cfg.retryBaseMs * 2 ** (attempts - 1));
+      const { event_id: _drop, ...headers } = msg.headers ?? {};
+      await this.d.db.transaction(async (tx) => {
+        await tx.update(webhookAuditLogs).set({ attempts, error: reason }).where(eq(webhookAuditLogs.id, audit.id));
+        await enqueueOutbox(tx, {
+          aggregateType: 'webhook', aggregateId: audit.id, topic: msg.topic, partitionKey: msg.key ?? audit.providerId,
+          payload: parsed, headers: { ...headers, retry: String(attempts) }, availableAt: new Date(Date.now() + delayMs),
+        });
+      });
+      return 'RETRY';
     }
   }
 
